@@ -71,7 +71,10 @@ export default Plugin.define({
         text,
         error,
       })
-      session.guards = Guards.after(session.guards, event.tool, event.input, failed, error)
+      // A shell command that exits non-zero comes back "completed": for the guards it failed, with its output's tail
+      // as the error, so the same build failing the same way is caught like any other repeated failure.
+      const exited = failed ? undefined : shellFailure(event.tool, event.result.output)
+      session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited)
       for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(work, file))
       if (event.tool === "read" && !failed) {
         const input = (event.input ?? {}) as { path?: unknown; offset?: unknown; limit?: unknown }
@@ -246,6 +249,18 @@ export default Plugin.define({
     }
   },
 })
+
+/** A finished shell command that did not succeed: its outcome and output tail, or undefined. */
+function shellFailure(tool: string, output: unknown) {
+  if (tool !== "shell" && tool !== "bash") return undefined
+  if (!output || typeof output !== "object") return undefined
+  const result = output as { exit?: unknown; timeout?: unknown; status?: unknown; output?: unknown }
+  if (result.status === "running") return undefined
+  const timedOut = result.timeout === true
+  if (!timedOut && (typeof result.exit !== "number" || result.exit === 0)) return undefined
+  const tail = typeof result.output === "string" ? result.output.trim().split("\n").slice(-5).join("\n") : ""
+  return `${timedOut ? "timed out" : `exit ${result.exit}`}: ${tail}`
+}
 
 function queryOf(input: unknown) {
   const query = (input as { query?: unknown } | undefined)?.query

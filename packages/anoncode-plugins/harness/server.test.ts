@@ -126,3 +126,16 @@ test("/lessons forget withdraws a lesson", async () => {
   await forget.catch(() => undefined)
   expect((run.storage.get("lessons") as any[])[0].withdrawn).toBe(true)
 })
+
+test("a shell command exiting non-zero the same way three times is refused", async () => {
+  const run = await start()
+  const sid = "s-exit"
+  for (let i = 0; i < 3; i++) {
+    await run.hooks.get("tool.execute.before")!({ tool: "shell", sessionID: sid, input: { command: "npm run build" } })
+    await run.hooks.get("tool.execute.after")!({ ...shellCall(sid, "npm run build", 1), result: { output: { exit: 1, output: `npm error Missing script: "build" (log ${i})` }, content: [] } })
+  }
+  expect(run.hooks.get("tool.execute.before")!({ tool: "shell", sessionID: sid, input: { command: "npm run build" } })).rejects.toThrow("failed 3 times")
+  // Exit 0 is a success and clears it.
+  await run.hooks.get("tool.execute.after")!(shellCall(sid, "npm run build", 0))
+  expect(await run.hooks.get("tool.execute.before")!({ tool: "shell", sessionID: sid, input: { command: "npm run build" } })).toBeUndefined()
+})
