@@ -52,6 +52,36 @@ recency and errors, and step 3 is skipped: no extra model calls. If a model call
 guess is used for that compression. `/focus` shows what was left out, `/focus off` sends
 everything again.
 
+## Harness
+
+The `harness` plugin keeps long runs on track. What it adds exists only in the request the
+model is sent; the stored chat is unchanged. The full list, with where each idea comes from,
+is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
+
+- **Task record.** Every tool result writes short facts: files changed, commands and their exit
+  status, test and build results, failures, the todo list. Nothing the model says writes one.
+  A brief of the record goes after the conversation with each request (so the cached prefix
+  stays the same), with detail only for what matters to the current goal. `/record` shows it;
+  the `task_record` tool looks facts up.
+- **Guards.** The same tool call failing the same way three times is refused the fourth time.
+  A command polled with sleeps is refused after three. A file read again unchanged is answered
+  with a one-line notice once.
+- **Stop checks.** With no reviewer loop running, a turn that ends after thinking with nothing
+  said, ends silent after running tools, or stops with goals or todos open is sent back once.
+- **Context**, in Settings: old outputs of tools that can simply be run again (read, grep,
+  glob, web fetch) are cleared from what is sent. "local" keeps the last 4 and clips long
+  ones, "cloud" keeps 12; "auto" picks local for providers on this machine or small windows.
+- **Lessons**, in Settings: when a reviewer loop finishes, lessons backed by a fact in the
+  record are kept, with anything that looks like a credential or an instruction dropped.
+  "keep, don't send" (the default) only shows them in `/lessons`; "keep and send" sends the
+  matching ones as reference notes and gives the agent a `lessons` tool. `/lessons forget
+  <id>` withdraws one.
+- **inspect agent.** A read-only subagent for going through big files or logs without filling
+  the chat.
+
+The reviewer loop also gained checkable goals, a verifier that must confirm "done", a
+strategist and a wrap-up before limits: see the [loop README](../packages/anoncode-plugins/loop/README.md).
+
 ## What's missing
 
 - A diff view, a terminal and renaming chats.

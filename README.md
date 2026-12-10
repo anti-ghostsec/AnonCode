@@ -8,7 +8,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 
 - **The agent** is [opencode](https://github.com/anomalyco/opencode), with its web app and cloud parts removed ([its readme](README.opencode.md)). Its one change: its folders are named `anoncode` (`OPENCODE_APP_NAME`)
 - **The app** (`packages/anoncode`) is a Rust window and the vault under it, with no browser inside
-- **Plugins** add a reviewer loop, FOCUS context compression, and strip identifying headers from model requests
+- **Plugins** add a reviewer loop, FOCUS context compression, a harness that keeps long runs on track, and strip identifying headers from model requests
 
 ## What it does
 
@@ -18,8 +18,9 @@ AnonCode is early. It works against real models, but parts of the window have on
 - Nothing goes to opencode's servers, and web access is off unless you allow it
 - **Loop…** has a reviewer check each turn against your request and keep the agent going
 - FOCUS leaves old parts of a long chat out of what the model sees, without summarising
+- The harness keeps a record of what tools really did, stops repeated failures, and makes the loop prove "done" before it stops
 
-A lost passphrase can't be recovered. [docs/DETAILS.md](docs/DETAILS.md) explains what is sealed, how FOCUS works and what isn't protected.
+A lost passphrase can't be recovered. [docs/DETAILS.md](docs/DETAILS.md) explains what is sealed, how FOCUS and the harness work and what isn't protected.
 
 ## Run
 
@@ -39,6 +40,7 @@ Add a model provider's API key in Settings and you're ready.
 cd packages/anoncode
 cargo test --release --no-default-features
 cargo build --release
+../anoncode-plugins/test.sh   # the plugins
 ```
 
 ## License

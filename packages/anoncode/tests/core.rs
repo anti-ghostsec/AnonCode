@@ -452,3 +452,44 @@ fn old_opencode_folders_are_renamed_once() {
     // Running it again changes nothing.
     anoncode::supervisor::rename_agent_folders(&home, &cache).unwrap();
 }
+
+#[test]
+fn settings_saved_before_the_harness_still_load() {
+    use anoncode::supervisor::{ContextMode, LessonMode, Settings};
+    let old = serde_json::json!({ "sandbox": true, "focus": false, "focus_share": 50 });
+    let settings: Settings = serde_json::from_value(old).unwrap();
+    assert_eq!(settings.context_mode, ContextMode::Auto);
+    assert_eq!(settings.lessons, LessonMode::Shadow);
+    assert!(!settings.focus);
+    let round = serde_json::to_value(Settings { context_mode: ContextMode::Local, lessons: LessonMode::Use, ..Settings::default() }).unwrap();
+    assert_eq!(round["context_mode"], "local");
+    assert_eq!(round["lessons"], "use");
+}
+
+#[test]
+fn harness_agents_cannot_change_files() {
+    let agents = anoncode::supervisor::agents();
+    // opencode applies the last matching rule.
+    let effect = |agent: &str, action: &str| {
+        agents[agent]["permissions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|rule| rule["action"] == "*" || rule["action"] == action)
+            .map(|rule| rule["effect"].as_str().unwrap().to_string())
+            .unwrap_or_else(|| "inherited".into())
+    };
+    for action in ["edit", "write", "patch", "shell", "subagent"] {
+        assert_eq!(effect("inspect", action), "deny", "inspect {action}");
+    }
+    for action in ["read", "grep", "glob"] {
+        assert_eq!(effect("inspect", action), "allow", "inspect {action}");
+    }
+    for action in ["edit", "write", "patch"] {
+        assert_eq!(effect("loop-verifier", action), "deny", "verifier {action}");
+    }
+    assert_eq!(effect("loop-verifier", "shell"), "inherited");
+    assert_eq!(agents["inspect"]["mode"], "subagent");
+    assert_eq!(agents["loop-verifier"]["hidden"], true);
+}

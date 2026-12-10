@@ -1,0 +1,279 @@
+import { stat } from "node:fs/promises"
+import path from "node:path"
+import { Plugin } from "@opencode/plugin"
+import { Bridge } from "./bridge"
+import { Compact } from "./compact"
+import { Guards } from "./guards"
+import { Lessons } from "./lessons"
+import { TaskRecord } from "./record"
+import { Turns } from "./turns"
+
+/**
+ * The harness: what keeps a long run on track, around the agent rather than inside it. See HARNESS.md for where each
+ * piece comes from.
+ *
+ * - A task record written from tool results only, sent as a short brief after the conversation on every request.
+ * - Guards: repeated identical failures and polling are refused; an unchanged file read again is skipped once.
+ * - Stop checks: a turn that ends thinking-only, silent after work, or with open todos is sent back (not in a loop,
+ *   whose reviewer does this itself).
+ * - Micro-compaction of old re-runnable tool outputs, by context mode.
+ * - Lessons kept with evidence after a loop finishes, in shadow or use mode.
+ *
+ * Nothing here changes the stored conversation. The brief, the cleared outputs and the lessons exist only in the
+ * request the model is sent.
+ */
+
+type Session = { record: TaskRecord.State; guards: Guards.State; nudges: { turn?: string; thinking: number; report: boolean; open: boolean } }
+
+const MAX_THINKING_NUDGES = 2
+
+export default Plugin.define({
+  id: "anoncode-harness",
+  async setup(ctx) {
+    const sessions = new Map<string, Session>()
+    const mode = (process.env.ANONCODE_CONTEXT_MODE ?? "auto").toLowerCase()
+    const lessonMode = (process.env.ANONCODE_LESSONS ?? "shadow").toLowerCase()
+    const work = process.env.ANONCODE_WORK ?? process.cwd()
+    const windows = new Map<string, number | undefined>()
+
+    const load = async (sessionID: string) => {
+      const known = sessions.get(sessionID)
+      if (known) return known
+      const stored = (await ctx.storage.get(`record:${sessionID}`)) as TaskRecord.State | undefined
+      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), nudges: { thinking: 0, report: false, open: false } }
+      sessions.set(sessionID, session)
+      Bridge.setRecord(sessionID, session.record)
+      return session
+    }
+    const saveRecord = async (sessionID: string, session: Session) => {
+      Bridge.setRecord(sessionID, session.record)
+      await ctx.storage.set(`record:${sessionID}`, session.record)
+    }
+
+    // Guards: refuse a call that is a repeat that can't help.
+    await ctx.tool.hook("execute.before", async (event) => {
+      const session = await load(event.sessionID)
+      const reason = Guards.refusal(session.guards, event.tool, event.input)
+      if (reason) throw new Error(reason)
+    })
+
+    // Every result: the record, the guards, and the re-read skip.
+    await ctx.tool.hook("execute.after", async (event) => {
+      const session = await load(event.sessionID)
+      const failed = event.status === "error"
+      const error = failed ? event.error.message : undefined
+      const text = failed ? undefined : contentText(event.result.content)
+      session.record = TaskRecord.observe(session.record, {
+        tool: event.tool,
+        input: event.input,
+        status: event.status,
+        output: failed ? undefined : event.result.output,
+        text,
+        error,
+      })
+      session.guards = Guards.after(session.guards, event.tool, event.input, failed, error)
+      for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(work, file))
+      if (event.tool === "read" && !failed) {
+        const input = (event.input ?? {}) as { path?: unknown; offset?: unknown; limit?: unknown }
+        if (typeof input.path === "string") {
+          const file = resolve(work, input.path)
+          const info = await stat(file).catch(() => undefined)
+          if (info?.isFile()) {
+            const key = `${file}#${String(input.offset ?? "")}:${String(input.limit ?? "")}`
+            const version = `${info.mtimeMs}:${info.size}`
+            const skip = Guards.skipRead(session.guards, key, version)
+            session.guards = Guards.noteRead(session.guards, key, version, skip)
+            if (skip)
+              event.result = {
+                ...event.result,
+                content: `${input.path} has not changed since you last read it in this conversation, so it is not shown again. If that earlier output is no longer in your context, read it again and it will be shown.`,
+              }
+          }
+        }
+      }
+      await saveRecord(event.sessionID, session)
+    })
+
+    // Every request: micro-compaction, then the brief (and lessons in use mode) after the conversation.
+    await ctx.session.hook("context", async (event) => {
+      const session = await load(event.sessionID)
+      const messages = event.messages as unknown as { role: string; content: string | { type: string; [key: string]: unknown }[] }[]
+      Compact.microCompact(messages, await contextMode(event.model))
+      const goals = Bridge.goals(event.sessionID)
+      const focus = [goals.find((goal) => !goal.met)?.text, lastUserText(messages)].filter(Boolean).join("\n")
+      const brief = TaskRecord.brief(session.record, focus, goals)
+      const learned = lessonMode === "use" ? Lessons.block(Lessons.search(await allLessons(), focus, 6)) : ""
+      const note = [brief, learned].filter(Boolean).join("\n\n")
+      if (!note) return
+      const text = `<harness_note>\n${note}\n</harness_note>`
+      const last = messages.at(-1)
+      if (last?.role === "user" && Array.isArray(last.content)) {
+        last.content = [...last.content, { type: "text", text }]
+        return
+      }
+      event.messages.push({ role: "user", content: [{ type: "text", text }] } as unknown as (typeof event.messages)[number])
+    })
+
+    const contextMode = async (model: { providerID: string; id: string }): Promise<Compact.Mode> => {
+      if (mode === "local" || mode === "cloud") return mode
+      const key = `${model.providerID}/${model.id}`
+      if (!windows.has(key)) {
+        const listed = await ctx.model.list().catch(() => undefined)
+        const found = (listed?.data ?? []).find((item) => item.providerID === model.providerID && item.id === model.id)
+        windows.set(key, found ? Math.min(found.limit.input ?? found.limit.context, found.limit.context) : undefined)
+      }
+      return Compact.autoMode(model.providerID, undefined, windows.get(key))
+    }
+
+    // Stop checks, when no loop runs: a turn that ended thinking-only, silent after work, or with open todos or goals.
+    await ctx.session.hook("experimental.idle", async (event) => {
+      if (Bridge.loopActive(event.sessionID)) return
+      if (event.background.some((work) => work.sessionID === event.sessionID)) return
+      const session = await load(event.sessionID)
+      const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
+      const turn = Turns.currentTurn(messages)
+      if (!turn.userID) return
+      if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false }
+      const end = Turns.ending(turn.after)
+      const nudge = async (text: string) => ctx.session.prompt({ sessionID: event.sessionID, text, metadata: { source: "harness" } })
+      if (end.thinkingOnly && session.nudges.thinking < MAX_THINKING_NUDGES) {
+        session.nudges.thinking++
+        return void (await nudge(Turns.THINKING_ONLY))
+      }
+      if (end.thinkingOnly) return
+      if (end.tools >= 3 && !end.reported && !session.nudges.report) {
+        session.nudges.report = true
+        return void (await nudge(Turns.NO_REPORT))
+      }
+      if (end.asks || session.nudges.open || end.tools === 0) return
+      const open = [
+        ...Bridge.goals(event.sessionID).filter((goal) => !goal.met).map((goal) => goal.text),
+        ...TaskRecord.visible(session.record).filter((fact) => fact.kind === "todo" && !fact.ok).map((fact) => fact.text),
+      ]
+      if (open.length === 0) return
+      session.nudges.open = true
+      await nudge(Turns.OPEN_WORK(open.slice(0, 12)))
+    })
+
+    // Lessons: kept after a loop finishes.
+    const allLessons = async () => ((await ctx.storage.get("lessons")) as Lessons.Lesson[] | undefined) ?? []
+    const stopLessons = Bridge.onLoopFinished((sessionID, task) => {
+      if (lessonMode === "off") return
+      void (async () => {
+        const session = await load(sessionID)
+        const facts = TaskRecord.visible(session.record)
+        if (facts.length === 0) return
+        const parent = await ctx.session.get({ sessionID })
+        const values: { [key: string]: string } = {
+          task: task.slice(0, 4_000),
+          record: facts
+            .slice(-120)
+            .map((fact) => `${fact.key} => ${fact.text}`)
+            .join("\n"),
+        }
+        const prompt = Lessons.EXTRACT_PROMPT.replace(/\$\{(task|record)\}/g, (_, key: string) => values[key] ?? "")
+        const reply = await ctx.experimental.generate.text({ prompt, model: parent.model })
+        const existing = await allLessons()
+        const admitted = Lessons.admit(Lessons.parse(reply.text), facts.map((fact) => fact.key), existing)
+        if (admitted.length === 0) return
+        await ctx.storage.set("lessons", [...existing, ...admitted.map((item) => ({ ...item, id: crypto.randomUUID().slice(0, 8), at: Date.now() }))])
+      })().catch((error) => console.warn("[anoncode-harness] lesson extraction failed", error))
+    })
+
+    await ctx.tool.transform((editor) => {
+      editor.add({
+        name: "task_record",
+        description:
+          "Look up the task record: facts about this conversation's work written only from tool results (files changed, commands and their exit status, test and build results, failures, todos). Give part of a key or text to filter, or nothing for all. Use it to check what really happened before claiming something is done.",
+        input: { type: "object", properties: { query: { type: "string", description: "Part of a key or text to filter by" } } },
+        execute: async (input, context) => ({ content: TaskRecord.lookup((await load(context.sessionID)).record, queryOf(input)) }),
+      })
+      if (lessonMode !== "off")
+        editor.add({
+          name: "lessons",
+          description:
+            "Search lessons kept from earlier work in this project (a cue, an action, and the evidence behind it). Use it when starting on something that may have been done before, such as building, testing or a tricky part of the code.",
+          input: { type: "object", properties: { query: { type: "string", description: "What you are about to do" } }, required: ["query"] },
+          execute: async (input) => ({ content: Lessons.format(Lessons.search(await allLessons(), queryOf(input))) }),
+        })
+    })
+
+    await ctx.command.transform((editor) => {
+      editor.add({
+        name: "record",
+        description: "show the task record: what tool results say happened in this conversation",
+        execute: async (input) => {
+          const session = await load(input.sessionID)
+          throw new Error(TaskRecord.brief(session.record, "", Bridge.goals(input.sessionID)) || "The record is empty: no tool has run in this conversation yet.")
+        },
+      })
+      editor.add({
+        name: "lessons",
+        description: "show lessons kept from earlier work [forget <id>]",
+        execute: async (input) => {
+          const text = input.prompt.text.trim()
+          const list = await allLessons()
+          if (text.startsWith("forget ")) {
+            const id = text.slice("forget ".length).trim()
+            if (!list.some((lesson) => lesson.id === id)) throw new Error(`No lesson ${id}.`)
+            await ctx.storage.set("lessons", list.map((lesson) => (lesson.id === id ? { ...lesson, withdrawn: true } : lesson)))
+            throw new Error(`Lesson ${id} withdrawn: it is no longer sent or searched.`)
+          }
+          const header =
+            lessonMode === "off"
+              ? "Lessons are off in Settings: none are kept."
+              : lessonMode === "use"
+                ? "Lessons are on: matching ones are sent with each request, as reference."
+                : "Lessons are in shadow mode: kept and shown here, never sent to the model."
+          throw new Error(`${header}\n\n${Lessons.format(list)}\n\n/lessons forget <id>   withdraw one`)
+        },
+      })
+    })
+
+    const controller = new AbortController()
+    void (async () => {
+      for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: controller.signal })) {
+        sessions.delete(event.data.sessionID)
+        Bridge.setGoals(event.data.sessionID, undefined)
+        await ctx.storage.remove(`record:${event.data.sessionID}`)
+      }
+    })().catch((error) => {
+      if (!controller.signal.aborted) console.error("[anoncode-harness] event stream failed", error)
+    })
+    return () => {
+      controller.abort()
+      stopLessons()
+    }
+  },
+})
+
+function queryOf(input: unknown) {
+  const query = (input as { query?: unknown } | undefined)?.query
+  return typeof query === "string" ? query : ""
+}
+
+function contentText(content: unknown) {
+  if (typeof content === "string") return content
+  if (Array.isArray(content)) return content.map((item) => (typeof item?.text === "string" ? item.text : "")).join("\n")
+  return undefined
+}
+
+/** The files a successful write, edit or patch changed. */
+function writtenFiles(tool: string, input: unknown, output: unknown): string[] {
+  const value = (input ?? {}) as { path?: unknown }
+  if ((tool === "edit" || tool === "write") && typeof value.path === "string") return [value.path]
+  if (tool === "patch" && output && typeof output === "object" && Array.isArray((output as { applied?: unknown }).applied))
+    return (output as { applied: { target?: unknown }[] }).applied.flatMap((item) => (typeof item.target === "string" ? [item.target] : []))
+  return []
+}
+
+function resolve(root: string, file: string) {
+  return path.isAbsolute(file) ? path.normalize(file) : path.join(root, file)
+}
+
+function lastUserText(messages: readonly { role: string; content: unknown }[]) {
+  const user = messages.findLast((message) => message.role === "user")
+  if (!user) return ""
+  if (typeof user.content === "string") return user.content
+  return (user.content as { type: string; text?: string }[]).flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n")
+}

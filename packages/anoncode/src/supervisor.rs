@@ -77,6 +77,30 @@ const MARK_HOME: &str = "home-out";
 /// The name the agent gives its folders under each XDG base directory.
 const AGENT_FOLDER: &str = "anoncode";
 
+/// Agents AnonCode adds to opencode's, for the harness (see packages/anoncode-plugins/HARNESS.md).
+///
+/// - `inspect`: a subagent that can only read (from ArtexV2's inspect subagent). It digests big files, logs or many
+///   files and reports what matters, so the main chat does not fill up with them.
+/// - `loop-verifier`: the reviewer loop's verifier. It re-runs each goal's check before "done" is accepted, so it may
+///   run commands, but it has no file-editing tools.
+pub fn agents() -> serde_json::Value {
+    let rule = |action: &str, effect: &str| serde_json::json!({ "action": action, "resource": "*", "effect": effect });
+    serde_json::json!({
+        "inspect": {
+            "mode": "subagent",
+            "description": "Read-only. Give it big files, logs or a part of the codebase to go through and a question; it reports back what matters, so your own context stays small. It cannot change files or run commands.",
+            "system": "You are a read-only inspector. Read what you are asked to and answer the question with what matters: names, paths, line numbers, the few lines that decide it. Quote exactly; don't guess. You cannot change anything or run commands. Keep the answer short.",
+            "permissions": [rule("*", "deny"), rule("read", "allow"), rule("grep", "allow"), rule("glob", "allow"), rule("task_record", "allow")],
+        },
+        "loop-verifier": {
+            "mode": "subagent",
+            "hidden": true,
+            "description": "Checks that a reviewer loop's goals are really met before the loop finishes.",
+            "permissions": [rule("edit", "deny"), rule("write", "deny"), rule("patch", "deny"), rule("subagent", "deny"), rule("todowrite", "deny")],
+        },
+    })
+}
+
 /// Projects made before the agent's folders were named "anoncode" have them as
 /// "opencode": move each to its new name once, so chats and settings carry over.
 /// A folder that already has the new name is left as it is.
@@ -130,6 +154,10 @@ pub struct Settings {
     pub tool_cache: bool,
     /// Lock AnonCode after this many minutes with no input (0: never).
     pub auto_lock_minutes: u32,
+    /// How much old tool output a chat keeps in what the model is sent.
+    pub context_mode: ContextMode,
+    /// Lessons kept from finished loops: not kept, kept but not sent, or sent.
+    pub lessons: LessonMode,
 }
 
 impl Default for Settings {
@@ -147,6 +175,8 @@ impl Default for Settings {
             focus_rollouts: 3,
             tool_cache: true,
             auto_lock_minutes: 0,
+            context_mode: ContextMode::Auto,
+            lessons: LessonMode::Shadow,
         }
     }
 }
@@ -155,11 +185,34 @@ impl Settings {
     /// What an agent is started with: changing these takes effect when a
     /// project is opened (or reopened).
     pub fn agent_part(&self) -> AgentPart {
-        (self.sandbox, self.web_fetch, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache)
+        (self.sandbox, self.web_fetch, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache, self.context_mode, self.lessons)
     }
 }
 
-pub type AgentPart = (bool, Access, Approvals, bool, u8, FocusDraft, u8, bool);
+pub type AgentPart = (bool, Access, Approvals, bool, u8, FocusDraft, u8, bool, ContextMode, LessonMode);
+
+/// How much old tool output a chat keeps (the harness plugin's micro-compaction).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ContextMode {
+    /// Local for providers on this machine or a small context window, cloud otherwise.
+    Auto,
+    /// Fewer old outputs, long ones clipped: for small local models.
+    Local,
+    /// More old outputs kept whole.
+    Cloud,
+}
+
+/// Lessons kept from finished loops (the harness plugin).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LessonMode {
+    Off,
+    /// Kept and shown by /lessons, never sent to the model.
+    Shadow,
+    /// Matching lessons are sent with each request, as reference.
+    Use,
+}
 
 /// FOCUS's draft model, as in the first AnonCode's `focusDraft` option.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -460,7 +513,7 @@ impl Manager {
             }
         }
         path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
-        let plugins: Vec<String> = ["loop", "focus", "privacy", "tidy", "limits"]
+        let plugins: Vec<String> = ["loop", "focus", "privacy", "tidy", "limits", "harness"]
             .iter()
             .filter(|p| self.cfg.root.join("packages/anoncode-plugins").join(p).is_dir())
             .map(|p| code.join("packages/anoncode-plugins").join(p).to_string_lossy().into_owned())
@@ -489,11 +542,12 @@ impl Manager {
             "share": "disabled",
             "policies": policies,
             "permissions": permissions,
+            "agents": agents(),
         });
         // For testing the reviewer loop: caps the agent's steps per turn, so
         // a bigger task can't be finished in one.
         if let Some(steps) = std::env::var("ANONCODE_AGENT_STEPS").ok().and_then(|v| v.parse::<u32>().ok()) {
-            config["agents"] = serde_json::json!({ "build": { "steps": steps } });
+            config["agents"]["build"] = serde_json::json!({ "steps": steps });
         }
         let mut env: Vec<(String, String)> = vec![
             ("PATH".into(), path.join(":")),
@@ -538,6 +592,8 @@ impl Manager {
             env.push(("RUSTUP_HOME".into(), if sandboxed { format!("{SANDBOX_TOOLS}/.rustup") } else { home_dir.join(".rustup").to_string_lossy().into_owned() }));
         }
         env.push(("ANONCODE_FOCUS".into(), if settings.focus { "on".into() } else { "off".into() }));
+        env.push(("ANONCODE_CONTEXT_MODE".into(), match settings.context_mode { ContextMode::Auto => "auto", ContextMode::Local => "local", ContextMode::Cloud => "cloud" }.into()));
+        env.push(("ANONCODE_LESSONS".into(), match settings.lessons { LessonMode::Off => "off", LessonMode::Shadow => "shadow", LessonMode::Use => "use" }.into()));
         env.push(("ANONCODE_FOCUS_SHARE".into(), settings.focus_share.clamp(20, 95).to_string()));
         env.push(("ANONCODE_FOCUS_DRAFT".into(), if settings.focus_draft == FocusDraft::Model { "model".into() } else { "quick".into() }));
         env.push(("ANONCODE_FOCUS_ROLLOUTS".into(), settings.focus_rollouts.clamp(1, 5).to_string()));

@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroize;
 
 use crate::api::Client;
-use crate::supervisor::{Access, AgentPart, Approvals, Config, FocusDraft, Manager, ProjectView, Provider, Settings};
+use crate::supervisor::{Access, AgentPart, Approvals, Config, ContextMode, FocusDraft, LessonMode, Manager, ProjectView, Provider, Settings};
 use crate::Result;
 
 /// Set by Ctrl+C and friends: close the window, which locks everything.
@@ -1140,6 +1140,23 @@ impl App {
                         ui.add(egui::Slider::new(&mut self.settings.focus_rollouts, 1..=5));
                     });
                 });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Context:");
+                ui.radio_value(&mut self.settings.context_mode, ContextMode::Auto, "auto")
+                    .on_hover_text("Local for providers on this machine (Ollama, LM Studio, llama.cpp, vLLM) or a context under 64k tokens, cloud otherwise.");
+                ui.radio_value(&mut self.settings.context_mode, ContextMode::Local, "local")
+                    .on_hover_text("Keeps the last 4 outputs of tools that can simply be run again (read, grep, glob, web fetch) and clips long ones. For small local models.");
+                ui.radio_value(&mut self.settings.context_mode, ContextMode::Cloud, "cloud")
+                    .on_hover_text("Keeps the last 12 such outputs whole.");
+            });
+            ui.horizontal(|ui| {
+                ui.label("Lessons:");
+                ui.radio_value(&mut self.settings.lessons, LessonMode::Off, "off").on_hover_text("No lessons are kept.");
+                ui.radio_value(&mut self.settings.lessons, LessonMode::Shadow, "keep, don't send")
+                    .on_hover_text("When a loop finishes, lessons backed by a tool result are kept. /lessons shows them; the model never sees them.");
+                ui.radio_value(&mut self.settings.lessons, LessonMode::Use, "keep and send")
+                    .on_hover_text("Lessons that match the task are sent with each request as reference notes, and the agent can search them.");
             });
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
                 .on_hover_text("cargo's registry, npm, bun, pip and Go caches and downloaded tools are kept on disk with each project and sealed when it locks, so big builds don't start from nothing each time. Off: they live in memory and are gone when the project locks.");

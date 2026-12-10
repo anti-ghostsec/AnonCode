@@ -10,6 +10,17 @@ export const ModelRef = Schema.Struct({
 }).annotate({ identifier: "AgenticLoop.ModelRef" })
 export type ModelRef = typeof ModelRef.Type
 
+export const Goal = Schema.Struct({ text: Schema.String, check: Schema.String, met: Schema.Boolean }).annotate({ identifier: "AgenticLoop.Goal" })
+export type Goal = typeof Goal.Type
+
+export const Round = Schema.Struct({
+  round: Schema.Number,
+  verdict: Schema.String,
+  reason: Schema.String,
+  instruction: Schema.optionalKey(Schema.String),
+}).annotate({ identifier: "AgenticLoop.Round" })
+export type Round = typeof Round.Type
+
 export interface State extends Schema.Schema.Type<typeof State> {}
 export const State = Schema.Struct({
   id: Schema.String,
@@ -40,4 +51,19 @@ export const State = Schema.Struct({
   ),
   boot: Schema.String,
   updatedAt: Schema.Number,
+  /** The mission split into goals that can each be checked, with whether the reviewer found each met. */
+  goals: Schema.optionalKey(Schema.Array(Goal)),
+  /** The last two verdicts: the reviewer's short working memory. */
+  history: Schema.optionalKey(Schema.Array(Round)),
+  /** Hints from the last strategist pass, for the next round's message. */
+  hints: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** Strategist passes in a row that found nothing new to try, and that found only work waiting on the user. */
+  saturated: Schema.optionalKey(Schema.Number),
+  waiting: Schema.optionalKey(Schema.Number),
+  /** The task record's size at the last round, to tell whether a round produced any new fact. */
+  facts: Schema.optionalKey(Schema.Number),
+  /** The wrap-up message was sent because a limit is near. */
+  wrapped: Schema.optionalKey(Schema.Boolean),
+  /** Thinking-only endings answered in the current round. */
+  nudges: Schema.optionalKey(Schema.Number),
 }).annotate({ identifier: "AgenticLoop.State" })

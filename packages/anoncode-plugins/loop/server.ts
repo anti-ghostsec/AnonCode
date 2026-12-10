@@ -1,5 +1,9 @@
 import { Plugin } from "@opencode/plugin"
+import { Bridge } from "../harness/bridge"
+import { TaskRecord } from "../harness/record"
+import { Turns } from "../harness/turns"
 import { duration, takeDuration } from "./duration"
+import { Plan } from "./plan"
 import { Definition, type State as LoopState } from "./rpc"
 
 /**
@@ -14,10 +18,7 @@ import { Definition, type State as LoopState } from "./rpc"
  * separate, stateless model call, so the worker and reviewer can use different models.
  */
 
-type Verdict =
-  | { verdict: "continue"; reason: string; instruction: string }
-  | { verdict: "done" | "blocked" | "paused"; reason: string }
-  | { verdict: "wait"; reason: string }
+type Verdict = Plan.Verdict
 
 const PREFIX = "session:"
 const MAX_TASK = 32_000
@@ -32,6 +33,7 @@ const MAX_NOTE = 8_000
 const MAX_REASON = 1_200
 const MAX_INSTRUCTION = 4_000
 const WAIT_LIMIT_MS = 30 * 60 * 1_000
+const MAX_THINKING_NUDGES = 2
 const USAGE = [
   "Usage:",
   "  /loop <review instructions>             arm a loop for the current conversation",
@@ -98,6 +100,9 @@ export default Plugin.define({
     const write = async (sessionID: string, state: LoopState | undefined) => {
       if (state) await ctx.storage.set(PREFIX + sessionID, state)
       else await ctx.storage.remove(PREFIX + sessionID)
+      // The harness shows the goals in its brief and leaves stop checks to the loop while it runs.
+      Bridge.setLoopActive(sessionID, state?.status === "active")
+      Bridge.setGoals(sessionID, state?.goals ? state.goals.map((goal) => ({ ...goal })) : undefined)
       await rpc.events
         .emit("changed", { sessionID, loop: state ?? null })
         .catch((error) => console.warn("[agentic-loop] failed to publish a change", error))
@@ -266,11 +271,17 @@ export default Plugin.define({
           )
         : undefined
 
+      const captured = task ? undefined : await captureGoal(input.sessionID)
+      const parent = await ctx.session.get({ sessionID: input.sessionID })
+      const goals = await decompose(task || captured || "", model ?? parent.model)
       const created: LoopState = {
         id: crypto.randomUUID(),
         status: "active",
         review: review || defaultReview(),
-        goal: task ? undefined : await captureGoal(input.sessionID),
+        goal: captured,
+        goals,
+        history: [],
+        facts: Bridge.record(input.sessionID)?.step ?? 0,
         reviewCost: 0,
         rounds: 0,
         maxRounds: MAX_ROUNDS,
@@ -299,6 +310,7 @@ export default Plugin.define({
         text: render(KICKOFF_MESSAGE, {
           review: quote(created.review),
           mission: quote(missionOf(created) || "(taken from the current conversation)"),
+          goals: Plan.formatGoals(goals),
         }),
         metadata: { source: "loop", loopID: created.id },
         delivery: input.delivery ?? "steer",
@@ -323,11 +335,17 @@ export default Plugin.define({
     const resumeLoop = async (sessionID: string) => {
       const state = await read(sessionID)
       if (state?.status !== "paused") throw new Error("No paused loop to resume.")
+      // The round count, goals and working memory carry over (sharenjun's planner handoff). A loop stopped by its
+      // round limit gets more rounds; its wrap-up may be sent again.
       const resumed: LoopState = {
         ...state,
         status: "active",
-        rounds: 1,
         stalls: 0,
+        saturated: 0,
+        waiting: 0,
+        nudges: 0,
+        wrapped: false,
+        maxRounds: state.rounds >= state.maxRounds ? state.rounds + MAX_ROUNDS : state.maxRounds,
         boot,
         updatedAt: Date.now(),
         ...(state.timeLimit ? { deadline: Date.now() + state.timeLimit * 60_000 } : {}),
@@ -336,9 +354,27 @@ export default Plugin.define({
       armDeadline(sessionID, resumed)
       await ctx.session.prompt({
         sessionID,
-        text: render(RESUME_MESSAGE, { mission: quote(truncate(missionOf(resumed), 1_000)) }),
+        text: render(RESUME_MESSAGE, {
+          mission: quote(truncate(missionOf(resumed), 1_000)),
+          goals: Plan.formatGoals(resumed.goals ?? []),
+          inflight: await lastToolCall(sessionID),
+        }),
         metadata: { source: "loop", loopID: resumed.id },
       })
+    }
+
+    /**
+     * The last tool call before a pause, when it did not finish cleanly: it may or may not have taken effect, so the
+     * resume message asks for a check before running it again (sharenjun's worker resume).
+     */
+    const lastToolCall = async (sessionID: string) => {
+      const messages = (await ctx.session.context({ sessionID })) as unknown as LooseMessage[]
+      const tool = messages
+        .flatMap((message) => (message.type === "assistant" ? (message.content ?? []).filter((part) => part.type === "tool") : []))
+        .at(-1)
+      const status = tool?.state?.status
+      if (!tool || status === "completed") return ""
+      return `\n\nThe last tool call before the pause, ${tool.name ?? "a tool"} (${clip(JSON.stringify(tool.state?.input ?? ""), 200)}), ${status === "error" ? "ended with an error" : "did not finish"}. It may or may not have taken effect: check before running it again.`
     }
 
     const clearLoop = async (sessionID: string) => {
@@ -348,6 +384,84 @@ export default Plugin.define({
       clearDeadline(sessionID)
       await stopReviewer(sessionID)
       await write(sessionID, undefined)
+    }
+
+    /** The mission split into checkable goals (ARTEX's goals agent). A failed call leaves one goal: the mission. */
+    const decompose = async (mission: string, model: LoopState["model"]) => {
+      if (!mission.trim() || !model) return Plan.parseGoals("", mission)
+      const reply = await ctx.experimental.generate
+        .text({ prompt: render(Plan.GOALS_PROMPT, { mission: escape(mission.slice(0, MAX_GOAL)) }), model })
+        .catch(() => ({ text: "" }))
+      return Plan.parseGoals(reply.text, mission)
+    }
+
+    const recordBrief = (sessionID: string, focus = "") => {
+      const record = Bridge.record(sessionID)
+      return record ? TaskRecord.brief(record, focus) || "(No tool has run yet.)" : "(The task record is not available.)"
+    }
+
+    /** New results since the last round: files changed, checks run, todos moved. */
+    const progressed = (sessionID: string, since: number) =>
+      TaskRecord.visible(Bridge.record(sessionID) ?? TaskRecord.empty()).some((fact) => fact.step > since && (fact.kind === "file" || fact.kind === "check" || fact.kind === "todo"))
+
+    /**
+     * A fresh verifier, in its own chat, re-runs each goal's check before "done" is accepted (artex-pro's goal
+     * verification, sharenjun's second confirmation). Its agent cannot change files.
+     */
+    const verify = async (sessionID: string, state: LoopState, evidence: string) => {
+      const parent = await ctx.session.get({ sessionID })
+      const agent = (await ctx.agent.get({ agentID: "loop-verifier" }).catch(() => undefined)) ? "loop-verifier" : await reviewerAgent(sessionID)
+      let childID: string | undefined
+      try {
+        const child = await ctx.session.create({
+          parentID: sessionID,
+          title: "Loop verification",
+          agent,
+          ...((state.model ?? parent.model) ? { model: state.model ?? parent.model } : {}),
+          metadata: { source: "loop", review: true, loopID: state.id },
+        })
+        childID = child.id
+        reviewers.set(sessionID, child.id)
+        await ctx.session.prompt({
+          sessionID: child.id,
+          delivery: "queue",
+          text: render(Plan.VERIFY_PROMPT, {
+            mission: escape(missionOf(state)),
+            goals: escape(Plan.formatGoals(state.goals ?? [])),
+            evidence: escape(evidence.slice(0, MAX_END_MESSAGE)),
+            record: escape(recordBrief(sessionID)),
+          }),
+        })
+        await ctx.session.wait({ sessionID: child.id })
+        const reply = [...(await ctx.session.context({ sessionID: child.id }))].reverse().find((message) => message.type === "assistant")
+        return { ...Plan.parseVerification(reply ? assistantText(reply) : ""), cost: (await ctx.session.get({ sessionID: child.id })).cost ?? 0 }
+      } catch (error) {
+        return { confirmed: false, reason: `The verifier failed: ${messageOf(error)}`, instruction: "Run the checks for each goal and show their output.", cost: 0 }
+      } finally {
+        if (childID) {
+          reviewers.delete(sessionID)
+          await ctx.session.remove({ sessionID: childID }).catch(() => undefined)
+        }
+      }
+    }
+
+    /** A read-only pass over the whole task (artex-pro's strategist). No tools; it only suggests. */
+    const strategize = async (sessionID: string, state: LoopState) => {
+      const parent = await ctx.session.get({ sessionID })
+      const model = state.model ?? parent.model
+      if (!model) return undefined
+      const reply = await ctx.experimental.generate
+        .text({
+          model,
+          prompt: render(Plan.STRATEGIST_PROMPT, {
+            mission: escape(missionOf(state)),
+            goals: escape(Plan.formatGoals(state.goals ?? [])),
+            history: escape(Plan.formatHistory(state.history ?? [])),
+            record: escape(recordBrief(sessionID, missionOf(state))),
+          }),
+        })
+        .catch(() => undefined)
+      return reply ? Plan.parseStrategy(reply.text) : undefined
     }
 
     const reviewerAgent = async (sessionID: string) => {
@@ -386,6 +500,9 @@ export default Plugin.define({
         end: escape(endText || "(The worker ended its turn without a text message.)"),
         notes: escape(userNotes || "(The user sent no new message this turn.)"),
         evidence: escape(evidence || "(The worker made no tool calls this turn.)"),
+        goals: escape(Plan.formatGoals(state.goals ?? [])),
+        history: escape(Plan.formatHistory(state.history ?? [])),
+        record: escape(recordBrief(sessionID, missionOf(state))),
       })
 
       let childID: string | undefined
@@ -405,21 +522,21 @@ export default Plugin.define({
         await ctx.session.wait({ sessionID: child.id })
         const childMessages = await ctx.session.context({ sessionID: child.id })
         const reply = [...childMessages].reverse().find((message) => message.type === "assistant")
-        verdict = reply ? parseVerdict(assistantText(reply)) : undefined
+        verdict = reply ? Plan.parseVerdict(assistantText(reply), state.goals ?? []) : undefined
       } catch (error) {
         // A reviewer that overran the context gets one compaction, then pauses on the next idle pass.
         if (isContextOverflow(error)) {
           const key = `${state.id}:${state.rounds}`
           if (compacted.get(sessionID) === key) {
             compacted.delete(sessionID)
-            verdict = { verdict: "paused", reason: "The loop reviewer's request is too large for the model" }
+            verdict = { verdict: "paused", reason: "The loop reviewer's request is too large for the model", met: [] }
           } else {
             compacted.set(sessionID, key)
             await ctx.session.compact({ sessionID })
-            verdict = { verdict: "wait", reason: "compacted" }
+            verdict = { verdict: "wait", reason: "compacted", met: [] }
           }
         } else {
-          verdict = { verdict: "paused", reason: `The loop reviewer failed: ${messageOf(error)}` }
+          verdict = { verdict: "paused", reason: `The loop reviewer failed: ${messageOf(error)}`, met: [] }
         }
       } finally {
         if (childID) {
@@ -428,7 +545,7 @@ export default Plugin.define({
           await ctx.session.remove({ sessionID: childID }).catch(() => undefined)
         }
       }
-      return { verdict, cost }
+      return { verdict, cost, evidence: [endText, evidence].filter(Boolean).join("\n\n") }
     }
 
     const compacted = new Map<string, string>()
@@ -451,20 +568,44 @@ export default Plugin.define({
         return
       }
 
+      // A turn that ended after thinking, with no text and no tool call, is not an answer (vulnhunter): send the
+      // worker back to finish it before the reviewer judges the round. Twice at most per round.
+      const turn = await turnSinceLoopMessage(sessionID, state.id)
+      if (Turns.ending(turn).thinkingOnly && (state.nudges ?? 0) < MAX_THINKING_NUDGES) {
+        if (await replace(sessionID, state, { ...state, nudges: (state.nudges ?? 0) + 1, updatedAt: Date.now() }))
+          await ctx.session.prompt({ sessionID, text: Turns.THINKING_ONLY, metadata: { source: "harness" } })
+        return
+      }
+
       clearTimer(sessionID)
       await enforceLimits(sessionID)
       if ((await read(sessionID))?.status !== "active") return
 
       const reviewed = await review(sessionID, state, background)
-      const verdict = reviewed.verdict
+      let verdict = reviewed.verdict
       if (verdict !== undefined && verdict.verdict !== "wait") compacted.delete(sessionID)
 
       let latest = await read(sessionID)
       if (!latest || latest.id !== state.id || latest.status !== "active") return
-      if (reviewed.cost > 0) {
+      let extraCost = reviewed.cost
+
+      // "done" is checked again by a fresh verifier before it is accepted.
+      if (verdict?.verdict === "done") {
+        const checked = await verify(sessionID, latest, reviewed.evidence)
+        extraCost += checked.cost
+        if (!checked.confirmed)
+          verdict = {
+            verdict: "continue",
+            reason: `The reviewer said done, but the verifier did not confirm it: ${checked.reason}`,
+            instruction: checked.instruction ?? "Fix what the verifier found and show the check passing.",
+            met: [],
+          }
+      }
+
+      if (extraCost > 0) {
         const withCost: LoopState = {
           ...latest,
-          reviewCost: (latest.reviewCost ?? 0) + reviewed.cost,
+          reviewCost: (latest.reviewCost ?? 0) + extraCost,
           updatedAt: Date.now(),
         }
         if (await replace(sessionID, latest, withCost)) latest = (await read(sessionID)) ?? latest
@@ -477,6 +618,17 @@ export default Plugin.define({
         watch(sessionID)
         return
       }
+      const goals = Plan.markMet(latest.goals ?? [], verdict.met)
+      const history = Plan.remember(latest.history ?? [], {
+        round: latest.rounds + 1,
+        verdict: verdict.verdict,
+        reason: verdict.reason,
+        ...("instruction" in verdict ? { instruction: verdict.instruction } : {}),
+      })
+      if (verdict.verdict !== "continue") {
+        const kept: LoopState = { ...latest, goals, history, updatedAt: Date.now() }
+        if (await replace(sessionID, latest, kept)) latest = (await read(sessionID)) ?? latest
+      }
       if (verdict.verdict === "paused" || verdict.verdict === "blocked") {
         await settle(sessionID, latest, "paused", verdict.reason)
         await ctx.session.prompt({
@@ -488,6 +640,7 @@ export default Plugin.define({
       }
       if (verdict.verdict === "done") {
         await settle(sessionID, latest, "complete", verdict.reason)
+        Bridge.loopFinished(sessionID, missionOf(latest))
         await ctx.session.prompt({
           sessionID,
           text: render(DONE_MESSAGE, { reason: quote(verdict.reason) }),
@@ -496,20 +649,67 @@ export default Plugin.define({
         return
       }
 
-      const stalled = sameReason(latest.reason, verdict.reason) || !(await usedTools(sessionID, latest.id))
+      if (verdict.verdict !== "continue") return
+      // Stalls: the same reason, a turn with no tool calls, or the same instruction again with no new fact.
+      const moved = progressed(sessionID, latest.facts ?? 0)
+      const stalled =
+        sameReason(latest.reason, verdict.reason) ||
+        !(await usedTools(sessionID, latest.id)) ||
+        Plan.repeated(latest.history ?? [], verdict.instruction, moved)
       const stalls = stalled ? (latest.stalls ?? 0) + 1 : 0
       if (stalls >= MAX_STALLS) {
         await settle(sessionID, latest, "paused", `Not making progress: ${verdict.reason}`)
         return
       }
+
+      // The strategist, every few rounds and whenever the loop stalls. It can stop the loop when nothing is left to
+      // try, or when the only work left waits on the user.
+      let hints: string[] = []
+      let counts = { saturated: latest.saturated ?? 0, waiting: latest.waiting ?? 0 }
+      if (stalls > 0 || (latest.rounds + 1) % Plan.STRATEGIST_EVERY === 0) {
+        const strategy = await strategize(sessionID, { ...latest, goals, history })
+        if (strategy) {
+          hints = strategy.hints
+          counts = Plan.tally(counts, strategy, moved)
+          if (counts.saturated >= Plan.SATURATION_LIMIT) {
+            await settle(sessionID, latest, "paused", "The strategist found nothing new to try, three times in a row")
+            await ctx.session.prompt({
+              sessionID,
+              text: render(STOP_MESSAGE, { verdict: "stopped", reason: quote("Every approach the strategist could see has been tried, three reviews in a row, with no new result.") }),
+              metadata: { source: "loop", loopID: latest.id },
+            })
+            return
+          }
+          if (counts.waiting >= Plan.WAITING_LIMIT) {
+            await settle(sessionID, latest, "paused", `Waiting for you: ${strategy.waitingOn}`)
+            await ctx.session.prompt({
+              sessionID,
+              text: render(WAITING_MESSAGE, { question: quote(strategy.waitingOn) }),
+              metadata: { source: "loop", loopID: latest.id },
+            })
+            return
+          }
+        }
+      }
+
       await enforceLimits(sessionID)
       latest = (await read(sessionID)) ?? latest
       if (latest.status !== "active") return
 
+      // Near a limit, the worker is told once to save its results and summarize instead of being cut off.
+      const near = latest.wrapped ? undefined : Plan.nearLimit(latest, await spent(sessionID, latest), Date.now())
       const next: LoopState = {
         ...latest,
         rounds: latest.rounds + 1,
         stalls,
+        goals,
+        history,
+        hints,
+        saturated: counts.saturated,
+        waiting: counts.waiting,
+        facts: Bridge.record(sessionID)?.step ?? latest.facts ?? 0,
+        nudges: 0,
+        wrapped: latest.wrapped || near !== undefined,
         reason: verdict.reason.slice(0, MAX_REASON),
         updatedAt: Date.now(),
       }
@@ -522,9 +722,19 @@ export default Plugin.define({
           reason: quote(verdict.reason),
           instruction: quote(verdict.instruction.slice(0, MAX_INSTRUCTION)),
           mission: quote(truncate(missionOf(next), 1_000)),
+          goals: Plan.formatGoals(goals),
+          hints: hints.length ? `\n\n**Strategist's hints.** Act on each, or say in one line why not.\n\n${hints.map((hint) => `- ${hint}`).join("\n")}` : "",
+          wrapup: near ? `\n\n**Wrap up: ${near} is near.** Save your results now (write files, commit if that is how this project works), then reply with what is done, what is not, and how to continue. Do not start anything new.` : "",
         }),
         metadata: { source: "loop", loopID: next.id },
       })
+    }
+
+    /** The worker's messages since the loop's last message. */
+    const turnSinceLoopMessage = async (sessionID: string, loopID: string) => {
+      const messages = (await ctx.session.context({ sessionID })) as unknown as Turns.TurnMessage[]
+      const marker = messages.findLastIndex((message) => message.metadata?.source === "loop" && message.metadata?.loopID === loopID)
+      return messages.slice(marker + 1)
     }
 
     await ctx.session.hook("experimental.idle", (event) =>
@@ -806,33 +1016,6 @@ function formatBackground(background: readonly { kind: string; sessionID: string
   ].join("\n")
 }
 
-function parseVerdict(text: unknown): Verdict | undefined {
-  if (typeof text !== "string") return undefined
-  const start = text.indexOf("{")
-  const end = text.lastIndexOf("}")
-  if (start === -1 || end < start) return undefined
-  try {
-    const value = JSON.parse(text.slice(start, end + 1)) as Record<string, unknown>
-    const reason = typeof value.reason === "string" ? value.reason : ""
-    if (!reason) return undefined
-    if (value.verdict === "continue")
-      return {
-        verdict: "continue",
-        reason,
-        instruction:
-          typeof value.instruction === "string" && value.instruction
-            ? value.instruction
-            : "Take the next concrete step toward the task.",
-      }
-    if (value.verdict === "done" || value.verdict === "blocked" || value.verdict === "paused")
-      return { verdict: value.verdict, reason }
-    if (value.verdict === "wait") return { verdict: "wait", reason }
-    return undefined
-  } catch {
-    return undefined
-  }
-}
-
 async function resolveModel(ctx: any, value: string): Promise<NonNullable<LoopState["model"]>> {
   const hash = value.lastIndexOf("#")
   const variant = hash > 0 ? value.slice(hash + 1) : undefined
@@ -950,6 +1133,10 @@ const KICKOFF_MESSAGE = `**Loop started.** A reviewer now checks every turn agai
 
 \${mission}
 
+**Goals** (each is checked before the loop can finish)
+
+\${goals}
+
 **The reviewer's rules**
 
 \${review}
@@ -964,17 +1151,25 @@ const CONTINUE_MESSAGE = `**Reviewer, round \${round} of \${maxRounds}: keep goi
 
 \${instruction}
 
+**Goals**
+
+\${goals}
+
 **Mission**
 
-\${mission}
+\${mission}\${hints}\${wrapup}
 
 Take that step. If you drifted, come back to the mission. Do not redo finished work, and show evidence when you verify.`
 
 const RESUME_MESSAGE = `**Loop resumed.** Continue the work from where you stopped.
 
+**Goals**
+
+\${goals}
+
 **Mission**
 
-\${mission}`
+\${mission}\${inflight}`
 
 const DONE_MESSAGE = `**Reviewer: the loop is complete.**
 
@@ -985,6 +1180,12 @@ Nothing more is needed for the loop. Reply with a one-line summary and stop.`
 const LIMIT_MESSAGE = `**Reviewer: the loop has stopped.** \${reason}.
 
 Stop the work here and reply with one or two lines on where it stands.`
+
+const WAITING_MESSAGE = `**Reviewer: the loop is waiting for you.** The only work left needs your answer:
+
+\${question}
+
+Do not continue the work. Reply with one line repeating the question and stop.`
 
 const STOP_MESSAGE = `**Reviewer: the loop is \${verdict}.**
 
@@ -1005,6 +1206,21 @@ The user's mission, captured when the loop was armed:
 <untrusted_mission>
 \${mission}
 </untrusted_mission>
+
+The goals the mission was split into, numbered, with how each is checked:
+<goals>
+\${goals}
+</goals>
+
+Your last two reviews (your working memory; older rounds are left out on purpose):
+<rounds>
+\${history}
+</rounds>
+
+The task record: facts written only from tool results in this conversation, so it shows what really happened:
+<record>
+\${record}
+</record>
 
 Judge goal drift: is the worker still working on this mission, or has it wandered into unrelated, over-broad, or premature work? Use only evidence from this turn. A claim without evidence is not proof. Older worker turns are deliberately excluded so they cannot crowd out the review prompt.
 
@@ -1029,15 +1245,15 @@ Tool evidence from this turn:
 
 This is round \${round} of at most \${maxRounds}. The worker has stalled \${stall} of \${maxStalls} allowed rounds in a row.
 
-Reply with exactly one JSON object and nothing else:
-{"verdict":"continue","reason":"<what is missing, wrong or unverified>","instruction":"<one concrete next step>"}
-{"verdict":"done","reason":"<the evidence that proves the task is complete>"}
+Reply with exactly one JSON object and nothing else. "goals_met" lists the numbers of the goals the evidence shows are met.
+{"verdict":"continue","reason":"<what is missing, wrong or unverified>","instruction":"<one concrete next step>","goals_met":[1]}
+{"verdict":"done","reason":"<why the whole mission is complete>","remaining":[],"evidence":[{"goal":1,"proof":"<the tool output that shows it, quoted>"}],"goals_met":[1]}
 {"verdict":"blocked","reason":"<what only the user can provide, or why the task is impossible>"}
 {"verdict":"paused","reason":"<what the user asked for>"}
 {"verdict":"wait","reason":"<the running background work the loop needs>"}
 
 Rules:
-- "done" only when the evidence proves the whole mission is complete. When in doubt, continue.
+- "done" only when the evidence proves the whole mission is complete: "remaining" must be empty and "evidence" must quote tool output for every goal. A separate verifier will re-run the checks. When in doubt, continue.
 - "continue" must always include one specific, actionable instruction. If the worker drifted, say what it drifted into and how to get back. Do not repeat an instruction that already failed without saying what to change.
 - "blocked" only when progress needs a user decision, credentials or a manual step, or the mission cannot be achieved.
 - "wait" only when the loop needs the result of listed background work. Never wait for a long-running server.
