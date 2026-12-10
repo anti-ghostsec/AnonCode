@@ -430,3 +430,25 @@ fn sealing_many_files_is_quick() {
     assert!(start.elapsed() < std::time::Duration::from_secs(5), "took {:?}", start.elapsed());
     assert_eq!(efs.paths().len(), files);
 }
+
+#[test]
+fn old_opencode_folders_are_renamed_once() {
+    let root = tmp("agent-folders");
+    let (home, cache) = (root.join("home"), root.join("cache"));
+    for d in ["data/opencode", "config/opencode", "state/opencode", ".opencode/plan", "state/anoncode"] {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    fs::create_dir_all(cache.join("xdg/opencode")).unwrap();
+    fs::write(home.join("data/opencode/chats.db"), b"x").unwrap();
+    fs::write(home.join("state/anoncode/keep"), b"new").unwrap();
+    anoncode::supervisor::rename_agent_folders(&home, &cache).unwrap();
+    assert_eq!(fs::read(home.join("data/anoncode/chats.db")).unwrap(), b"x");
+    assert!(home.join("config/anoncode").is_dir() && !home.join("config/opencode").exists());
+    assert!(home.join(".anoncode/plan").is_dir() && !home.join(".opencode").exists());
+    assert!(cache.join("xdg/anoncode").is_dir());
+    // A folder that already has the new name is left alone, and so is the old one.
+    assert_eq!(fs::read(home.join("state/anoncode/keep")).unwrap(), b"new");
+    assert!(home.join("state/opencode").is_dir());
+    // Running it again changes nothing.
+    anoncode::supervisor::rename_agent_folders(&home, &cache).unwrap();
+}

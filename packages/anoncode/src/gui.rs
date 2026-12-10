@@ -1338,9 +1338,9 @@ impl App {
                         ui.push_id(i, |ui| message(ui, m, &tab.live));
                     }
                     // A reply streaming before its message is stored.
-                    for ((mid, _), (reasoning, body)) in &tab.live {
+                    for ((mid, ordinal), (reasoning, body)) in &tab.live {
                         if !tab.messages.iter().any(|m| m["id"] == mid.as_str()) {
-                            live_part(ui, *reasoning, body);
+                            live_part(ui, *ordinal, *reasoning, body);
                         }
                     }
                     for text in &tab.waiting {
@@ -1766,7 +1766,7 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
             for (i, part) in content.iter().enumerate() {
                 let streamed = live.get(&(mid.clone(), i as u64)).filter(|_| part["text"].as_str().is_none_or(str::is_empty));
                 if let Some((reasoning, body)) = streamed {
-                    live_part(ui, *reasoning, body);
+                    live_part(ui, i as u64, *reasoning, body);
                     continue;
                 }
                 match part["type"].as_str().unwrap_or("") {
@@ -1790,8 +1790,8 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
                     _ => {}
                 }
             }
-            for ((_, _), (reasoning, body)) in live.range((mid.clone(), content.len() as u64)..).take_while(|((id, _), _)| *id == mid) {
-                live_part(ui, *reasoning, body);
+            for ((_, ordinal), (reasoning, body)) in live.range((mid.clone(), content.len() as u64)..).take_while(|((id, _), _)| *id == mid) {
+                live_part(ui, *ordinal, *reasoning, body);
             }
             if let Some(error) = m["error"]["message"].as_str().or(m["error"]["name"].as_str()) {
                 ui.colored_label(ui.visuals().error_fg_color, format!("The model request failed: {error}"));
@@ -2095,10 +2095,19 @@ fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
     ctx.memory_mut(|m| m.request_focus(id));
 }
 
-/// Part of a reply as it is being written.
-fn live_part(ui: &mut Ui, reasoning: bool, body: &str) {
+/// Part of a reply as it is being written. Thinking goes straight into the same collapsed
+/// "Thinking" header the stored reply uses (same id, so opening it while it streams keeps it
+/// open), never shown expanded first.
+fn live_part(ui: &mut Ui, ordinal: u64, reasoning: bool, body: &str) {
     if reasoning {
-        ui.label(RichText::new(clip(body.trim(), 600)).weak().italics());
+        if !body.trim().is_empty() {
+            let words = body.split_whitespace().count();
+            egui::CollapsingHeader::new(RichText::new(format!("Thinking…  ({words} words)")).weak().small())
+                .id_salt(("think", ordinal as usize))
+                .show(ui, |ui| {
+                    copy_menu(ui.label(RichText::new(body).weak()), body);
+                });
+        }
         return;
     }
     prose(ui, &crate::tidy::tidy(body));

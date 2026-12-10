@@ -9,7 +9,9 @@ import { roots } from "#global-roots"
 import { Flock } from "./flock.js"
 import { makeGlobalNode } from "./effect/app-node.js"
 
-const app = "opencode"
+// The folder name under each XDG base directory (and under tmp). An embedding app such as
+// AnonCode sets OPENCODE_APP_NAME so the agent's folders carry its own name.
+const app = process.env.OPENCODE_APP_NAME || "opencode"
 const { data, cache, config, state, tmp } = roots(app)
 
 const paths = {
@@ -27,6 +29,9 @@ const paths = {
 }
 
 export const Path = paths
+
+/** The app's folder name, as used under the XDG base directories. */
+export const Name = app
 
 Flock.setGlobal({ state })
 

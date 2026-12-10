@@ -6,7 +6,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 
 ## How it's built
 
-- **The agent** is [opencode](https://github.com/anomalyco/opencode), unmodified, with its web app and cloud parts removed ([its readme](README.opencode.md))
+- **The agent** is [opencode](https://github.com/anomalyco/opencode), with its web app and cloud parts removed ([its readme](README.opencode.md)). Its one change: its folders are named `anoncode` (`OPENCODE_APP_NAME`)
 - **The app** (`packages/anoncode`) is a Rust window and the vault under it, with no browser inside
 - **Plugins** add a reviewer loop, FOCUS context compression, and strip identifying headers from model requests
 

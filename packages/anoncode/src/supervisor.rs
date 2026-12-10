@@ -74,6 +74,28 @@ const SYSTEM: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "
 /// crash is sealed back in only if it was AnonCode's own.
 const MARK_WORK: &str = "work-out";
 const MARK_HOME: &str = "home-out";
+/// The name the agent gives its folders under each XDG base directory.
+const AGENT_FOLDER: &str = "anoncode";
+
+/// Projects made before the agent's folders were named "anoncode" have them as
+/// "opencode": move each to its new name once, so chats and settings carry over.
+/// A folder that already has the new name is left as it is.
+pub fn rename_agent_folders(home: &Path, cache: &Path) -> std::io::Result<()> {
+    let pairs = [
+        (home.join("data/opencode"), home.join("data").join(AGENT_FOLDER)),
+        (home.join("config/opencode"), home.join("config").join(AGENT_FOLDER)),
+        (home.join("state/opencode"), home.join("state").join(AGENT_FOLDER)),
+        (home.join("cache/opencode"), home.join("cache").join(AGENT_FOLDER)),
+        (home.join(".opencode"), home.join(format!(".{AGENT_FOLDER}"))),
+        (cache.join("xdg/opencode"), cache.join("xdg").join(AGENT_FOLDER)),
+    ];
+    for (old, new) in pairs {
+        if old.is_dir() && !new.exists() {
+            fs::rename(&old, &new)?;
+        }
+    }
+    Ok(())
+}
 const MARK_CACHE: &str = "cache-out";
 /// Where the build caches are, inside the sandbox.
 const SANDBOX_CACHE: &str = "/cache";
@@ -387,6 +409,7 @@ impl Manager {
         }
         create_private_dir(&paths.work)?;
         create_private_dir(&paths.home)?;
+        rename_agent_folders(&paths.home, &paths.cache)?;
         let (child, port, password, sandboxed) = self.spawn_server(&paths)?;
         self.open.insert(id.to_string(), Open { vault, port, password, child, sandboxed });
         Ok(())
@@ -477,6 +500,9 @@ impl Manager {
             ("HOME".into(), home.to_string_lossy().into_owned()),
             ("LANG".into(), std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into())),
             ("TERM".into(), "xterm-256color".into()),
+            // The agent's own folders (data, config, state, cache, tmp, plans) are named
+            // "anoncode", not "opencode".
+            ("OPENCODE_APP_NAME".into(), AGENT_FOLDER.into()),
             ("XDG_DATA_HOME".into(), home.join("data").to_string_lossy().into_owned()),
             ("XDG_CONFIG_HOME".into(), home.join("config").to_string_lossy().into_owned()),
             ("XDG_STATE_HOME".into(), home.join("state").to_string_lossy().into_owned()),
