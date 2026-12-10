@@ -16,6 +16,7 @@ async function start(context: any[] = []) {
   const commands = new Map<string, any>()
   const storage = new Map<string, unknown>()
   const prompts: { sessionID: string; text: string }[] = []
+  const interrupts: string[] = []
   const ctx = {
     storage: {
       get: async (key: string) => storage.get(key),
@@ -30,6 +31,7 @@ async function start(context: any[] = []) {
       hook: async (name: string, handler: Handler) => void hooks.set(`session.${name}`, handler),
       context: async () => context,
       prompt: async (input: { sessionID: string; text: string }) => void prompts.push(input),
+      interrupt: async (input: { sessionID: string }) => void interrupts.push(input.sessionID),
       get: async () => ({ model: { providerID: "deepseek", id: "flash" } }),
     },
     command: { transform: async (fn: (editor: any) => void) => fn({ add: (command: any) => commands.set(command.name, command) }) },
@@ -38,7 +40,7 @@ async function start(context: any[] = []) {
     event: { subscribe: () => ({ async *[Symbol.asyncIterator]() {} }) },
   }
   await plugin.setup(ctx as never)
-  return { hooks, tools, commands, storage, prompts }
+  return { hooks, tools, commands, storage, prompts, interrupts }
 }
 
 const shellCall = (sessionID: string, command: string, exit: number) => ({
@@ -138,4 +140,57 @@ test("a shell command exiting non-zero the same way three times is refused", asy
   // Exit 0 is a success and clears it.
   await run.hooks.get("tool.execute.after")!(shellCall(sid, "npm run build", 0))
   expect(await run.hooks.get("tool.execute.before")!({ tool: "shell", sessionID: sid, input: { command: "npm run build" } })).toBeUndefined()
+})
+
+test("a read cut short says how long the file is and to search it", async () => {
+  const run = await start()
+  const dir = await mkdtemp(path.join(tmpdir(), "harness-"))
+  const file = path.join(dir, "big.log")
+  await writeFile(file, Array.from({ length: 4_000 }, (_, i) => `line ${i}`).join("\n"))
+  const read = { tool: "read", sessionID: "s-big", input: { path: file }, status: "completed", result: { output: { truncated: true }, content: [{ type: "text", text: "Read file big.log, lines 1-828\n1: line 0" }] } }
+  await run.hooks.get("tool.execute.after")!(read)
+  const said = JSON.stringify(read.result.content)
+  expect(said).toContain("lines 1-828")
+  expect(said).toContain("the file has 4,000 lines")
+  expect(said).toContain("grep -n")
+  // A whole read gets no note.
+  const whole = { ...read, sessionID: "s-big2", result: { output: { truncated: false }, content: [{ type: "text", text: "1: line 0" }] } }
+  await run.hooks.get("tool.execute.after")!(whole)
+  expect(whole.result.content).toHaveLength(1)
+})
+
+test("a turn that says it can't touch the files, without trying, is sent back once", async () => {
+  const context = [
+    { type: "user", id: "u1", text: "fix the tests" },
+    { type: "assistant", content: [{ type: "text", text: "I'm sorry, but I don't have the capability to directly access or modify the code. Could you paste the errors?" }] },
+  ]
+  const run = await start(context)
+  await run.hooks.get("session.experimental.idle")!({ sessionID: "s-refuse", background: [] })
+  await run.hooks.get("session.experimental.idle")!({ sessionID: "s-refuse", background: [] })
+  expect(run.prompts.map((item) => item.text)).toEqual([Turns.CAN_ACT])
+})
+
+test("three refused calls in a row stop the turn, with the reason left for the loop", async () => {
+  const run = await start()
+  const sid = "s-stuck"
+  const failing = { tool: "edit", sessionID: sid, input: { path: "a.js", oldString: "x", newString: "y" }, status: "error", error: "oldString not found" }
+  for (let i = 0; i < 3; i++) {
+    await run.hooks.get("tool.execute.before")!(failing)
+    await run.hooks.get("tool.execute.after")!(failing)
+  }
+  const refuse = async () => {
+    const thrown = await Promise.resolve(run.hooks.get("tool.execute.before")!(failing)).then(() => undefined, (error: Error) => error.message)
+    await run.hooks.get("tool.execute.after")!({ ...failing, error: thrown })
+    return thrown
+  }
+  expect(await refuse()).toStartWith("Refused:")
+  expect(await refuse()).toStartWith("Refused:")
+  expect(run.interrupts).toEqual([])
+  expect(await refuse()).toContain(Turns.STUCK)
+  await Bun.sleep(5)
+  expect(run.interrupts).toEqual([sid])
+  expect(Bridge.takeStuck(sid)).toBe(Turns.STUCK)
+  // A call that goes through starts the count again.
+  await run.hooks.get("tool.execute.before")!({ tool: "read", sessionID: sid, input: { path: "b.js" } })
+  expect(await refuse()).not.toContain(Turns.STUCK)
 })

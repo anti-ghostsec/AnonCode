@@ -906,7 +906,7 @@ export default Plugin.define({
           const reason =
             event.type === "session.execution.failed"
               ? `The session failed: ${event.data.error.message}`
-              : "Stopped by the user"
+              : (Bridge.takeStuck(sessionID) ?? "Stopped by the user")
           await pauseActive(sessionID, reason)
         }
       })().catch((error) => {

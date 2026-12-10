@@ -63,11 +63,20 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   A brief of the record goes after the conversation with each request (so the cached prefix
   stays the same), with detail only for what matters to the current goal. `/record` shows it;
   the `task_record` tool looks facts up.
-- **Guards.** The same tool call failing the same way three times is refused the fourth time.
-  A command polled with sleeps is refused after three. A file read again unchanged is answered
-  with a one-line notice once.
+- **Guards.** The same tool call failing the same way three times is refused the fourth time
+  (a shell command's non-zero exit counts as failing). A command polled with sleeps is refused
+  after three. A cycle of one to three calls that comes out the same each time (the same edit
+  made again and again, edit-then-run with the same edit) is refused the fourth time round.
+  Killing processes by a name the agent runs under (`pkill bun`, `killall node`) is refused,
+  since it would end the session. A file read again unchanged is answered with a one-line
+  notice once. Three refused calls in a row stop the turn; a loop then pauses with that reason.
+- **Long files.** A read the read tool cut short says how many lines the file has and to search
+  it rather than page through.
 - **Stop checks.** With no reviewer loop running, a turn that ends after thinking with nothing
-  said, ends silent after running tools, or stops with goals or todos open is sent back once.
+  said, ends silent after running tools, stops with goals or todos open, or says it can't reach
+  the files without having tried a tool is sent back once.
+- **Bench.** `packages/anoncode-plugins/bench` runs the real agent with these plugins and with
+  an earlier release's, on the same tasks, with a scripted model or a real one (see its README).
 - **Context**, in Settings: old outputs of tools that can simply be run again (read, grep,
   glob, web fetch) are cleared from what is sent. "local" keeps the last 4 and clips long
   ones, "cloud" keeps 12; "auto" picks local for providers on this machine or small windows.

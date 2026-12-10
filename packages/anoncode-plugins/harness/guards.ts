@@ -1,18 +1,41 @@
 export * as Guards from "./guards"
 
 /**
- * Guards against two ways an agent spins (from ARTEX's fail-loop and anti-poll guards), and the re-read skip (from
- * ArtexV2's read dedup). All three are per conversation and pure: the plugin feeds them tool calls and results.
+ * Guards against two ways an agent spins (from ARTEX's fail-loop and anti-poll guards), the re-read skip (from
+ * ArtexV2's read dedup), and a kill-by-name that would take the agent down with it. All three are per conversation and pure: the plugin feeds them tool calls and results.
  */
 
 /** Three identical failures mean a fourth try can't turn out differently. */
 export const REPEAT_LIMIT = 3
+
+/** The longest cycle of calls caught, and how many calls are kept to find it. */
+const MAX_PERIOD = 3
+const RECENT = MAX_PERIOD * REPEAT_LIMIT
+
+/**
+ * Whether the next call would go round a cycle of 1 to 3 calls for the fourth time, each call coming out the same way
+ * each time: the same edit made again and again, the same file read with nothing in between, edit-then-run with the
+ * same edit. A call whose outcome changed (failed, then worked) is not going round in circles. Returns the cycle's
+ * length.
+ */
+export function cycle(recent: readonly { call: string; outcome: string }[], next: string) {
+  for (let period = 1; period <= MAX_PERIOD; period++) {
+    const span = period * REPEAT_LIMIT
+    if (recent.length < span) break
+    const tail = recent.slice(-span)
+    const repeats = tail.every((item, index) => index < period || (item.call === tail[index - period]!.call && item.outcome === tail[index - period]!.outcome))
+    if (repeats && tail[0]!.call === next) return period
+  }
+  return undefined
+}
 
 export type State = {
   /** Failures in a row per (tool, input, error). A success on the same call clears it. */
   failures: { [signature: string]: { count: number; error: string } }
   /** The last polling command (with its sleep taken out) and how many times in a row it ran. */
   poll?: { command: string; count: number }
+  /** The latest calls that ran and how each came out, oldest first, for the cycle check. */
+  recent?: { call: string; outcome: string }[]
   /** Files read, by path: the version that was read and whether its one skip was used. */
   reads: { [path: string]: { version: string; skipped: boolean } }
 }
@@ -28,6 +51,14 @@ export function refusal(guards: State, tool: string, input: unknown) {
   const failed = guards.failures[callSignature(tool, input)]
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`
+  const period = cycle(guards.recent ?? [], callSignature(tool, input))
+  if (period)
+    return period === 1
+      ? `Refused: this exact ${tool} call has already run ${REPEAT_LIMIT} times in a row. Nothing changed in between, so it can't give anything new (an edit is already made, a file already read, a command already run). Take a different step: look at what the result says, change something, or tell the user what is blocking you.`
+      : `Refused: your last ${period * REPEAT_LIMIT} calls are the same ${period} calls repeated ${REPEAT_LIMIT} times, and this one would start the cycle again. Going round again can't give anything new. Take a different step: look at what the results say, change the approach, or tell the user what is blocking you.`
+  const killer = killsAgent(tool, input)
+  if (killer)
+    return `Refused: "${clip(killer, 80)}" stops every process with that name, and the agent you are running in is one of them (it runs on bun), so this would end the session. Stop only your own process: by its PID (\`kill <pid>\`; \`$!\` right after starting it with &), by its port (\`fuser -k 3917/tcp\`), or by its script (\`pkill -f server.js\`).`
   const command = pollingCommand(tool, input)
   if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
     return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
@@ -36,15 +67,18 @@ export function refusal(guards: State, tool: string, input: unknown) {
 
 /** After a call: count it. */
 export function after(guards: State, tool: string, input: unknown, failed: boolean, error = ""): State {
+  // A call this guard refused never ran: it says nothing new about the call.
+  if (failed && error.startsWith("Refused:")) return guards
   const signature = callSignature(tool, input)
   const failures = { ...guards.failures }
   const previous = failures[signature]
   if (failed && previous && previous.error === normalizeError(error)) failures[signature] = { count: previous.count + 1, error: previous.error }
   else if (failed) failures[signature] = { count: 1, error: normalizeError(error) }
   else delete failures[signature]
+  const recent = [...(guards.recent ?? []), { call: signature, outcome: failed ? normalizeError(error) : "ok" }].slice(-RECENT)
   const command = pollingCommand(tool, input)
   const poll = command ? { command, count: guards.poll?.command === command ? guards.poll.count + 1 : 1 } : tool === "shell" || tool === "bash" ? undefined : guards.poll
-  return { ...guards, failures, poll }
+  return { ...guards, failures, poll, recent }
 }
 
 /**
@@ -61,6 +95,19 @@ export function pollingCommand(tool: string, input: unknown) {
     .replace(/\s*(&&|;)\s*(&&|;)\s*/g, " && ")
     .trim()
   return rest || undefined
+}
+
+/**
+ * A shell command that kills processes by a name the agent itself runs under: `pkill bun`, `killall node`,
+ * `pkill -f anoncode`, `kill -9 -1`. Returns the offending part. Killing by PID, port or a script's own name is left alone.
+ */
+export function killsAgent(tool: string, input: unknown) {
+  if (tool !== "shell" && tool !== "bash") return undefined
+  const command = typeof (input as { command?: unknown })?.command === "string" ? (input as { command: string }).command : ""
+  const byName = /\b(?:pkill|killall)\b(?:\s+-(?:-?[a-zA-Z]+(?:[= ]\w+)?|\d+))*\s+['"]?(bun|node|nodejs|anoncode|opencode|bash|sh)['"]?(?=\s*(?:$|[;&|)]))/.exec(command)
+  if (byName) return byName[0].trim()
+  const everything = /\bkill\s+(?:-(?:9|KILL|TERM|s\s+\w+)\s+)?-1\b/.exec(command)
+  return everything?.[0].trim()
 }
 
 /**

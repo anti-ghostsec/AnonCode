@@ -15,3 +15,12 @@ test("the harness's own messages don't start a new turn", () => {
   expect(turn.userID).toBe("u1")
   expect(Turns.ending(turn.after)).toMatchObject({ thinkingOnly: false, reported: true, asks: true })
 })
+
+test("a turn that says it cannot touch the files is caught, a normal answer is not", () => {
+  const said = (text: string) => Turns.ending([{ type: "assistant", content: [{ type: "text", text }] }])
+  expect(said("I'm sorry, but I don't have the capability to directly access or modify the code in your src/ directory.").disclaims).toBe(true)
+  expect(said("I cannot run commands on your machine, but here is how you could do it.").disclaims).toBe(true)
+  expect(said("As an AI, I can only suggest changes.").disclaims).toBe(true)
+  expect(said("I fixed slugify and truncate; the tests pass now.").disclaims).toBe(false)
+  expect(said("The test can't run because bun is missing.").disclaims).toBe(false)
+})

@@ -45,3 +45,26 @@ test("an unchanged re-read is skipped once, then goes through", () => {
   expect(Guards.skipRead(Guards.noteRead(guards, "/w/a.ts", "1:10", false), "/w/a.ts", "2:12")).toBe(false)
   expect(Guards.skipRead(Guards.forgetRead(Guards.noteRead(guards, "/w/a.ts", "1:10", false), "/w/a.ts"), "/w/a.ts", "1:10")).toBe(false)
 })
+
+test("killing by a name the agent runs under is refused, killing your own process is not", () => {
+  const kills = (command: string) => Guards.killsAgent("shell", { command })
+  for (const command of ["pkill bun", "killall node", "pkill -9 bun", "sleep 1; pkill -f anoncode", "kill -9 -1", "pkill bun && echo done", 'pkill "bun"'])
+    expect(kills(command)).toBeTruthy()
+  for (const command of ["pkill -f server.js", "kill 4242", "kill %1", "fuser -k 3917/tcp", "pkill -f 'bun server.js'", "echo pkill bunny", "bun run build"])
+    expect(kills(command)).toBeUndefined()
+  expect(Guards.refusal(Guards.fresh(), "shell", { command: "pkill bun" })).toContain("end the session")
+})
+
+test("a cycle of one to three calls going round a fourth time is refused", () => {
+  const run = (calls: [string, unknown][]) => calls.reduce((guards, [tool, input]) => Guards.after(guards, tool, input, false), Guards.fresh())
+  const edit: [string, unknown] = ["edit", { path: "a.js", oldString: "x", newString: "xx" }]
+  const read: [string, unknown] = ["read", { path: "a.js" }]
+  const start: [string, unknown] = ["shell", { command: "bun server.js", background: true }]
+  expect(Guards.refusal(run([edit, edit, edit]), ...edit)).toContain("already run 3 times")
+  expect(Guards.refusal(run([edit, edit]), ...edit)).toBeUndefined()
+  expect(Guards.refusal(run([edit, start, edit, start, edit, start]), ...edit)).toContain("same 2 calls")
+  expect(Guards.refusal(run([edit, start, read, edit, start, read, edit, start, read]), ...edit)).toContain("same 3 calls")
+  // Different steps in between: no cycle.
+  expect(Guards.refusal(run([edit, read, edit, start, edit, read]), ...edit)).toBeUndefined()
+  expect(Guards.refusal(run([read, read, read]), "read", { path: "b.js" })).toBeUndefined()
+})

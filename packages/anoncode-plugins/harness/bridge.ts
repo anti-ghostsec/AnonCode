@@ -7,6 +7,7 @@ export * as Bridge from "./bridge"
  * - The loop writes a conversation's goals; the harness shows them in the brief and its stop checks read them.
  * - The harness writes the task record; the loop's verifier, strategist and stall check read it.
  * - The loop says when it finishes, so the harness can extract lessons.
+ * - The harness says why it stopped a turn, so a loop that pauses on that stop gives the real reason.
  */
 import type { TaskRecord } from "./record"
 
@@ -17,6 +18,7 @@ type Shared = {
   loops: Set<string>
   records: Map<string, TaskRecord.State>
   finished: ((sessionID: string, task: string) => void)[]
+  stuck: Map<string, string>
 }
 
 const holder = globalThis as { __anoncodeHarness?: Shared }
@@ -25,6 +27,7 @@ const shared: Shared = (holder.__anoncodeHarness ??= {
   loops: new Set(),
   records: new Map(),
   finished: [],
+  stuck: new Map(),
 })
 
 export const goals = (sessionID: string) => shared.goals.get(sessionID) ?? []
@@ -46,3 +49,11 @@ export const onLoopFinished = (listener: (sessionID: string, task: string) => vo
   }
 }
 export const loopFinished = (sessionID: string, task: string) => shared.finished.forEach((listener) => listener(sessionID, task))
+
+/** The harness stopped this conversation's turn, and why. Read once by whoever reports the stop. */
+export const setStuck = (sessionID: string, reason: string) => shared.stuck.set(sessionID, reason)
+export const takeStuck = (sessionID: string) => {
+  const reason = shared.stuck.get(sessionID)
+  shared.stuck.delete(sessionID)
+  return reason
+}

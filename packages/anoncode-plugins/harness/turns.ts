@@ -30,6 +30,8 @@ export type Ending = {
   reported: boolean
   /** The last text asks the user something. */
   asks: boolean
+  /** The last text says it cannot reach the files or run commands, which an agent with tools can. */
+  disclaims: boolean
 }
 
 export function ending(turn: readonly TurnMessage[]): Ending {
@@ -43,13 +45,24 @@ export function ending(turn: readonly TurnMessage[]): Ending {
     thinkingOnly: last !== undefined && thought && !called && text === "",
     tools: assistants.reduce((sum, message) => sum + (message.content ?? []).filter((part) => part.type === "tool").length, 0),
     reported: text !== "",
+    disclaims: DISCLAIMS.test(text),
     asks: /\?\s*$|\?\s*\n|\b(should i|do you want|would you like|let me know|which (one|option)|can you (confirm|provide))\b/i.test(text),
   }
 }
 
+const DISCLAIMS =
+  /\b(i (do not|don't|cannot|can't|am unable to|am not able to)( directly)? (have (the )?(ability|capability|access)|access|read|see|open|modify|edit|run|execute|browse)|as an ai\b|i('m| am) (just )?a (text-based|language model))/i
+
 export const THINKING_ONLY = `Your last turn ended after thinking, with no reply and no tool call, so nothing reached the user. Continue from where your thinking got to: take the next step, or give your answer.`
 
 export const NO_REPORT = `You ran several tools this turn and ended without saying anything. Tell the user what you found and did, in a few lines, and what is left if anything.`
+
+export const STUCK = `Stopped: the last three tool calls were all refused as repeats that can't help, and the model kept sending them. Look at what is failing, or give the task to a stronger model.`
+
+export const CAN_ACT = `You do have access here: you have tools that read, search and edit the files in this project and run shell commands in it. Don't ask the user to paste things or do the steps; use the tools and do the task yourself.`
+
+export const PARTIAL_READ = (file: string, shown: string | undefined, total: number) =>
+  `Note: this is only part of ${file}${shown ? ` (lines ${shown})` : ""}; the file has ${total.toLocaleString("en")} lines. To find something in a long file, search it (for example grep -n with a pattern such as ERROR or the name you're after) instead of reading it page by page.`
 
 export const OPEN_WORK = (items: readonly string[]) => `You stopped while this work is still open:
 ${items.map((item) => `- ${item}`).join("\n")}

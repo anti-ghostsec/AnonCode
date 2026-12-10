@@ -13,9 +13,11 @@ import { Turns } from "./turns"
  * piece comes from.
  *
  * - A task record written from tool results only, sent as a short brief after the conversation on every request.
- * - Guards: repeated identical failures and polling are refused; an unchanged file read again is skipped once.
- * - Stop checks: a turn that ends thinking-only, silent after work, or with open todos is sent back (not in a loop,
- *   whose reviewer does this itself).
+ * - Guards: repeated identical failures, polling and killing the agent by name are refused, and three refusals in a
+ *   row stop the turn; an unchanged file read again is skipped once.
+ * - Stop checks: a turn that ends thinking-only, silent after work, with open todos, or saying it can't touch the
+ *   files without trying is sent back (not in a loop, whose reviewer does this itself).
+ * - A read cut short says how long the file is and to search it rather than page through.
  * - Micro-compaction of old re-runnable tool outputs, by context mode.
  * - Lessons kept with evidence after a loop finishes, in shadow or use mode.
  *
@@ -23,9 +25,13 @@ import { Turns } from "./turns"
  * request the model is sent.
  */
 
-type Session = { record: TaskRecord.State; guards: Guards.State; nudges: { turn?: string; thinking: number; report: boolean; open: boolean } }
+type Session = { record: TaskRecord.State; guards: Guards.State; refusals: number; nudges: { turn?: string; thinking: number; report: boolean; open: boolean; refused: boolean } }
 
 const MAX_THINKING_NUDGES = 2
+/** Refused calls in a row before the turn is stopped: a model that keeps sending them is not reading the refusals. */
+const MAX_REFUSALS = 3
+/** Files up to this size get their line count in a cut-short read's note. */
+const MAX_COUNTED_BYTES = 64 * 1024 * 1024
 
 export default Plugin.define({
   id: "anoncode-harness",
@@ -40,7 +46,7 @@ export default Plugin.define({
       const known = sessions.get(sessionID)
       if (known) return known
       const stored = (await ctx.storage.get(`record:${sessionID}`)) as TaskRecord.State | undefined
-      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), nudges: { thinking: 0, report: false, open: false } }
+      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false } }
       sessions.set(sessionID, session)
       Bridge.setRecord(sessionID, session.record)
       return session
@@ -54,7 +60,19 @@ export default Plugin.define({
     await ctx.tool.hook("execute.before", async (event) => {
       const session = await load(event.sessionID)
       const reason = Guards.refusal(session.guards, event.tool, event.input)
-      if (reason) throw new Error(reason)
+      if (!reason) {
+        session.refusals = 0
+        return
+      }
+      session.refusals++
+      if (session.refusals >= MAX_REFUSALS) {
+        session.refusals = 0
+        Bridge.setStuck(event.sessionID, Turns.STUCK)
+        // After this call's refusal is delivered, not from inside the hook that is still running it.
+        setTimeout(() => void ctx.session.interrupt({ sessionID: event.sessionID, resume: false }).catch(() => undefined), 0)
+        throw new Error(`${reason}\n\n${Turns.STUCK}`)
+      }
+      throw new Error(reason)
     })
 
     // Every result: the record, the guards, and the re-read skip.
@@ -91,6 +109,12 @@ export default Plugin.define({
                 ...event.result,
                 content: `${input.path} has not changed since you last read it in this conversation, so it is not shown again. If that earlier output is no longer in your context, read it again and it will be shown.`,
               }
+            else if (isTruncated(event.result.output) && info.size <= MAX_COUNTED_BYTES) {
+              const total = (await Bun.file(file).text()).split("\n").length
+              const shown = /lines (\d+)-(\d+)/.exec(text ?? "")
+              const note = Turns.PARTIAL_READ(input.path, shown ? `${shown[1]}-${shown[2]}` : undefined, total)
+              event.result = { ...event.result, content: appendText(event.result.content, note) }
+            }
           }
         }
       }
@@ -136,7 +160,7 @@ export default Plugin.define({
       const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
       const turn = Turns.currentTurn(messages)
       if (!turn.userID) return
-      if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false }
+      if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false, refused: false }
       const end = Turns.ending(turn.after)
       const nudge = async (text: string) => ctx.session.prompt({ sessionID: event.sessionID, text, metadata: { source: "harness" } })
       if (end.thinkingOnly && session.nudges.thinking < MAX_THINKING_NUDGES) {
@@ -144,6 +168,10 @@ export default Plugin.define({
         return void (await nudge(Turns.THINKING_ONLY))
       }
       if (end.thinkingOnly) return
+      if (end.tools === 0 && end.disclaims && !session.nudges.refused) {
+        session.nudges.refused = true
+        return void (await nudge(Turns.CAN_ACT))
+      }
       if (end.tools >= 3 && !end.reported && !session.nudges.report) {
         session.nudges.report = true
         return void (await nudge(Turns.NO_REPORT))
@@ -260,6 +288,17 @@ function shellFailure(tool: string, output: unknown) {
   if (!timedOut && (typeof result.exit !== "number" || result.exit === 0)) return undefined
   const tail = typeof result.output === "string" ? result.output.trim().split("\n").slice(-5).join("\n") : ""
   return `${timedOut ? "timed out" : `exit ${result.exit}`}: ${tail}`
+}
+
+/** A read cut short by the read tool's own limit. */
+function isTruncated(output: unknown) {
+  return !!output && typeof output === "object" && (output as { truncated?: unknown }).truncated === true
+}
+
+function appendText(content: unknown, note: string) {
+  if (typeof content === "string") return `${content}\n\n${note}`
+  if (Array.isArray(content)) return [...content, { type: "text", text: note }]
+  return note
 }
 
 function queryOf(input: unknown) {
