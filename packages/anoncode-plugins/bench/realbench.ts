@@ -4,14 +4,19 @@ import { existsSync, readFileSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { HARD } from "./hard"
-import { agent, type Arm, BASE_REF, BENCH, messages, proxy } from "./lib"
+import { agent, type Arm, BASE_REF, BENCH, messages, pinCores, proxy } from "./lib"
 
 const MODEL = process.env.BENCH_MODEL ?? "deepseek-v4-1-flash"
-const KEY = process.env.VENICE_KEY_FILE ?? ""
-if (!KEY) throw new Error("Set VENICE_KEY_FILE to a file holding a Venice API key.")
+/** The model id as a file name ("pollinations/openai" has a slash). */
+const MODEL_FILE = MODEL.replace(/[^a-zA-Z0-9._-]+/g, "_")
+const KEY = process.env.BENCH_KEY_FILE ?? process.env.VENICE_KEY_FILE ?? ""
+if (!KEY) throw new Error("Set BENCH_KEY_FILE to a file holding the API key for BENCH_API_URL (Venice by default).")
+pinCores()
 const REPS = Number(process.env.BENCH_REPS ?? 2)
 const QUIET_MS = 30_000
-const LIMIT_MS = 12 * 60_000
+/** BENCH_TIME_SCALE stretches every time limit, for slow endpoints (free tiers take ~40 s a reply). */
+const SCALE = Number(process.env.BENCH_TIME_SCALE ?? 1)
+const LIMIT_MS = 12 * 60_000 * SCALE
 const SUITE = process.env.BENCH_SUITE ?? "easy"
 
 type Task = {
@@ -107,7 +112,7 @@ function writeFileSyncSafe(file: string, text: string) {
   require("node:fs").writeFileSync(file, text)
 }
 
-type Result = { task: string; arm: string; rep: number; ok: boolean; note: string; requests: number; toolCalls: number; input: number; output: number; cached: number; seconds: number; error?: string }
+type Result = { task: string; arm: string; rep: number; ok: boolean; note: string; requests: number; toolCalls: number; input: number; output: number; cached: number; seconds: number; waited?: number; error?: string }
 
 /** What each running job is doing, for the heartbeat. */
 const phases = new Map<string, { phase: string; since: number; requests: () => number }>()
@@ -132,19 +137,21 @@ async function once(task: Task, arm: Arm, rep: number): Promise<Result> {
     else void a.call("POST", `/api/session/${id}/command`, { name: "loop", text: task.start.loop }).catch(() => undefined)
     // Done: no model call for QUIET_MS, or the time limit.
     step("working")
-    const limit = ((task as { minutes?: number }).minutes ?? LIMIT_MS / 60_000) * 60_000
-    while (Date.now() - started < limit) {
+    const minutes = (task as { minutes?: number }).minutes
+    const limit = minutes ? minutes * 60_000 * SCALE : LIMIT_MS
+    // Time spent waiting on a rate-limited endpoint does not count against the limit.
+    while (Date.now() - started - llm.waited!() < limit) {
       await Bun.sleep(2_000)
       if (Date.now() - llm.last() > QUIET_MS && Date.now() - started > QUIET_MS) break
     }
     step("reading transcript")
     const transcript = await messages(a, id)
     const toolCalls = transcript.reduce((n, m) => n + (m.type === "assistant" ? (m.content ?? []).filter((p: any) => p.type === "tool").length : 0), 0)
-    await Bun.write(path.join(BENCH, "transcripts", `${SUITE}-${MODEL}-${task.name.replace(/[^a-z0-9]+/gi, "_")}-${label}-${rep}.json`), JSON.stringify(transcript, null, 1))
+    await Bun.write(path.join(BENCH, "transcripts", `${SUITE}-${MODEL_FILE}-${task.name.replace(/[^a-z0-9]+/gi, "_")}-${label}-${rep}.json`), JSON.stringify(transcript, null, 1))
     step("checking")
     const verdict = task.check(a.work)
     const usage = llm.usage!()
-    return { task: task.name, arm: label, rep, ...verdict, requests: llm.requests.length, toolCalls, ...usage, seconds: Math.round((Date.now() - started) / 1000) }
+    return { task: task.name, arm: label, rep, ...verdict, requests: llm.requests.length, toolCalls, ...usage, seconds: Math.round((Date.now() - started - llm.waited!()) / 1000), waited: Math.round(llm.waited!() / 1000) }
   } catch (error) {
     return { task: task.name, arm: label, rep, ok: false, note: /ECONNREFUSED|Unable to connect/.test(`${error}`) ? "agent died (killed by its own command?)" : "bench error", requests: llm.requests.length, toolCalls: 0, input: 0, output: 0, cached: 0, seconds: 0, error: `${error}`.slice(0, 300) }
   } finally {
@@ -155,10 +162,10 @@ async function once(task: Task, arm: Arm, rep: number): Promise<Result> {
   }
 }
 
-const out = path.join(BENCH, `real-${SUITE}-${MODEL}.jsonl`)
+const out = path.join(BENCH, `real-${SUITE}-${MODEL_FILE}.jsonl`)
 const jobs: (() => Promise<Result>)[] = []
 for (let rep = 1; rep <= REPS; rep++) for (const task of tasks) for (const arm of ["base", "current"] as Arm[]) jobs.push(() => once(task, arm, rep))
-const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY ?? 4)
+const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY ?? 2)
 setInterval(() => {
   for (const [tag, p] of phases) console.error(`  ${new Date().toISOString().slice(11, 19)} ${tag}: ${p.phase} ${Math.round((Date.now() - p.since) / 1000)}s, ${p.requests()} requests`)
 }, 30_000).unref()
@@ -174,7 +181,7 @@ await Promise.all(
       const index = next
       console.error(`${new Date().toISOString()} start ${index}/${jobs.length}`)
       // A run that outlives its limit by 5 minutes is written off, so one stuck run can't hold up the rest.
-      const result = await Promise.race([job(), Bun.sleep(LIMIT_MS + 5 * 60_000).then(() => ({ task: `job ${index}`, arm: "?", rep: 0, ok: false, note: "bench: run stuck", requests: 0, toolCalls: 0, input: 0, output: 0, cached: 0, seconds: 0 }) as Result)])
+      const result = await Promise.race([job(), Bun.sleep((LIMIT_MS + 5 * 60_000) * (Number(process.env.BENCH_MIN_GAP ?? 0) > 0 ? 6 : 1)).then(() => ({ task: `job ${index}`, arm: "?", rep: 0, ok: false, note: "bench: run stuck", requests: 0, toolCalls: 0, input: 0, output: 0, cached: 0, seconds: 0 }) as Result)])
       finished++
       console.log(JSON.stringify(result))
       require("node:fs").appendFileSync(out, `${JSON.stringify(result)}\n`)

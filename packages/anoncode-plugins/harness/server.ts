@@ -42,6 +42,8 @@ export default Plugin.define({
     const work = process.env.ANONCODE_WORK ?? process.cwd()
     const windows = new Map<string, number | undefined>()
 
+    // The context mode each session was last sent with, so the re-read skip knows what micro-compaction kept.
+    const modes = new Map<string, Compact.Mode>()
     const load = async (sessionID: string) => {
       const known = sessions.get(sessionID)
       if (known) return known
@@ -94,6 +96,7 @@ export default Plugin.define({
       const exited = failed ? undefined : shellFailure(event.tool, event.result.output)
       session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited)
       for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(work, file))
+      if (!failed && Compact.REFETCHABLE.has(event.tool)) session.guards = Guards.refetchable(session.guards)
       if (event.tool === "read" && !failed) {
         const input = (event.input ?? {}) as { path?: unknown; offset?: unknown; limit?: unknown }
         if (typeof input.path === "string") {
@@ -101,9 +104,12 @@ export default Plugin.define({
           const info = await stat(file).catch(() => undefined)
           if (info?.isFile()) {
             const key = `${file}#${String(input.offset ?? "")}:${String(input.limit ?? "")}`
-            const version = `${info.mtimeMs}:${info.size}`
-            const skip = Guards.skipRead(session.guards, key, version)
-            session.guards = Guards.noteRead(session.guards, key, version, skip)
+            // Small files are hashed too: a shell edit (sed -i, git checkout) that keeps the size within the same mtime
+            // tick would otherwise look unchanged.
+            const version = `${info.mtimeMs}:${info.size}${info.size <= 256_000 ? `:${Bun.hash(await Bun.file(file).arrayBuffer()).toString(36)}` : ""}`
+            // Skipped only while micro-compaction still shows the earlier read whole.
+            const skip = Guards.skipRead(session.guards, key, version, Compact.SETTINGS[modes.get(event.sessionID) ?? "cloud"])
+            session.guards = Guards.noteRead(session.guards, key, version, skip, (text ?? "").length)
             if (skip)
               event.result = {
                 ...event.result,
@@ -125,7 +131,9 @@ export default Plugin.define({
     await ctx.session.hook("context", async (event) => {
       const session = await load(event.sessionID)
       const messages = event.messages as unknown as { role: string; content: string | { type: string; [key: string]: unknown }[] }[]
-      Compact.microCompact(messages, await contextMode(event.model))
+      const compactMode = await contextMode(event.model)
+      modes.set(event.sessionID, compactMode)
+      Compact.microCompact(messages, compactMode)
       const goals = Bridge.goals(event.sessionID)
       const focus = [goals.find((goal) => !goal.met)?.text, lastUserText(messages)].filter(Boolean).join("\n")
       const brief = TaskRecord.brief(session.record, focus, goals)
@@ -165,7 +173,7 @@ export default Plugin.define({
       const nudge = async (text: string) => ctx.session.prompt({ sessionID: event.sessionID, text, metadata: { source: "harness" } })
       if (end.thinkingOnly && session.nudges.thinking < MAX_THINKING_NUDGES) {
         session.nudges.thinking++
-        return void (await nudge(Turns.THINKING_ONLY))
+        return void (await nudge(end.cutOff ? Turns.THOUGHT_TOO_LONG : Turns.THINKING_ONLY))
       }
       if (end.thinkingOnly) return
       if (end.tools === 0 && end.disclaims && !session.nudges.refused) {

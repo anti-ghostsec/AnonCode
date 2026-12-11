@@ -36,8 +36,11 @@ export type State = {
   poll?: { command: string; count: number }
   /** The latest calls that ran and how each came out, oldest first, for the cycle check. */
   recent?: { call: string; outcome: string }[]
-  /** Files read, by path: the version that was read and whether its one skip was used. */
-  reads: { [path: string]: { version: string; skipped: boolean } }
+  /** Files read, by path: the version that was read, whether its one skip was used, which refetchable output it was
+   * (see `refetched`) and how long it was. */
+  reads: { [path: string]: { version: string; skipped: boolean; at?: number; length?: number } }
+  /** How many outputs of refetchable tools (read, grep, …) came back so far: micro-compaction clears all but the newest. */
+  refetched?: number
 }
 
 export const fresh = (): State => ({ failures: {}, reads: {} })
@@ -111,17 +114,31 @@ export function killsAgent(tool: string, input: unknown) {
 }
 
 /**
- * Before a read: whether to skip it, because the file has not changed since this conversation read it. Each version
- * of a file is skipped once at most; reading it again goes through, so a read that context compression left out can
- * always be had again.
+ * Before a read: whether to skip it, because the file has not changed since this conversation read it and that read is
+ * still in what the model sees. Each version of a file is skipped once at most; reading it again goes through, so a
+ * read that context compression left out can always be had again. `window` is what micro-compaction keeps: the newest
+ * `keep` refetchable outputs, each clipped to `clip` characters (0: not clipped). An earlier read it cleared or clipped
+ * is not skipped, since the model no longer has it.
  */
-export function skipRead(guards: State, path: string, version: string) {
+export function skipRead(guards: State, path: string, version: string, window?: { keep: number; clip: number }) {
   const seen = guards.reads[path]
-  return seen !== undefined && seen.version === version && !seen.skipped
+  if (seen === undefined || seen.version !== version || seen.skipped) return false
+  if (!window) return true
+  if (seen.at !== undefined && (guards.refetched ?? 0) - seen.at >= window.keep) return false
+  if (window.clip > 0 && (seen.length ?? 0) > window.clip) return false
+  return true
 }
 
-export function noteRead(guards: State, path: string, version: string, skipped: boolean): State {
-  return { ...guards, reads: { ...guards.reads, [path]: { version, skipped } } }
+export function noteRead(guards: State, path: string, version: string, skipped: boolean, length?: number): State {
+  // A skipped read leaves the earlier one as the copy the model has.
+  const earlier = guards.reads[path]
+  const entry = skipped && earlier ? { ...earlier, skipped } : { version, skipped, at: guards.refetched ?? 0, length }
+  return { ...guards, reads: { ...guards.reads, [path]: entry } }
+}
+
+/** A refetchable tool's output came back (see `refetched`). */
+export function refetchable(guards: State): State {
+  return { ...guards, refetched: (guards.refetched ?? 0) + 1 }
 }
 
 /** A file was written: whatever was read of it before is out of date. */
@@ -131,9 +148,20 @@ export function forgetRead(guards: State, path: string): State {
   return { ...guards, reads }
 }
 
-/** Errors differ in numbers that don't matter (times, ports, line counts). */
-function normalizeError(error: string) {
-  return error.replace(/\d+(\.\d+)?/g, "#").replace(/\s+/g, " ").trim().slice(0, 300)
+/** Errors differ in numbers that don't matter (times, line counts), but an exit code or HTTP status is kept: a retry
+ * that now fails differently is not the same failure. */
+export function normalizeError(error: string) {
+  const kept: string[] = []
+  const marked = error.replace(/\b(exit(?:ed)?(?: with)?(?: code| status)?|code|status|signal)\s*[:=]?\s*(\d+)\b/gi, (_, word: string, n: string) => {
+    kept.push(`${word.toLowerCase()} ${n}`)
+    return "\u0000"
+  })
+  return marked
+    .replace(/\d+(\.\d+)?/g, "#")
+    .replace(/\u0000/g, () => kept.shift() ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 300)
 }
 
 /** JSON with sorted keys, so the same input always gives the same signature. */

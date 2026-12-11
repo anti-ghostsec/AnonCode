@@ -24,3 +24,9 @@ test("a turn that says it cannot touch the files is caught, a normal answer is n
   expect(said("I fixed slugify and truncate; the tests pass now.").disclaims).toBe(false)
   expect(said("The test can't run because bun is missing.").disclaims).toBe(false)
 })
+
+test("a thinking-only reply that ran out of tokens is marked cut off", () => {
+  const end = Turns.ending([{ type: "assistant", finish: "length", content: [{ type: "reasoning", text: "first I will plan every step…" }] }])
+  expect(end).toMatchObject({ thinkingOnly: true, cutOff: true })
+  expect(Turns.ending([{ type: "assistant", finish: "stop", content: [{ type: "reasoning", text: "hm" }] }]).cutOff).toBe(false)
+})

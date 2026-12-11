@@ -68,3 +68,22 @@ test("a cycle of one to three calls going round a fourth time is refused", () =>
   expect(Guards.refusal(run([edit, read, edit, start, edit, read]), ...edit)).toBeUndefined()
   expect(Guards.refusal(run([read, read, read]), "read", { path: "b.js" })).toBeUndefined()
 })
+
+test("a re-read is not skipped once micro-compaction has cleared or clipped the earlier read", () => {
+  const window = { keep: 4, clip: 6_000 }
+  let guards = Guards.refetchable(Guards.fresh())
+  guards = Guards.noteRead(guards, "/w/a.ts", "1:10", false, 100)
+  guards = Guards.refetchable(guards)
+  expect(Guards.skipRead(guards, "/w/a.ts", "1:10", window)).toBe(true)
+  for (let i = 0; i < 4; i++) guards = Guards.refetchable(guards)
+  expect(Guards.skipRead(guards, "/w/a.ts", "1:10", window)).toBe(false)
+  let long = Guards.noteRead(Guards.refetchable(Guards.fresh()), "/w/b.ts", "1:10", false, 9_000)
+  long = Guards.refetchable(long)
+  expect(Guards.skipRead(long, "/w/b.ts", "1:10", window)).toBe(false)
+  expect(Guards.skipRead(long, "/w/b.ts", "1:10", { keep: 12, clip: 0 })).toBe(true)
+})
+
+test("errors that differ only in exit code are different failures", () => {
+  expect(Guards.normalizeError("failed with exit code 1 after 2.3s")).not.toBe(Guards.normalizeError("failed with exit code 2 after 2.3s"))
+  expect(Guards.normalizeError("failed with exit code 1 after 2.3s")).toBe(Guards.normalizeError("failed with exit code 1 after 9.1s"))
+})

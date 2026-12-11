@@ -9,6 +9,8 @@ export type TurnMessage = {
   id?: string
   text?: string
   metadata?: { [key: string]: unknown }
+  /** Why the model stopped: "length" when it ran out of output tokens. */
+  finish?: string
   content?: ReadonlyArray<{ type: string; text?: string }>
 }
 
@@ -24,6 +26,8 @@ export function currentTurn(messages: readonly TurnMessage[]) {
 export type Ending = {
   /** The last assistant message thought and stopped: no text and no tool call. */
   thinkingOnly: boolean
+  /** The last assistant message ran out of output tokens. */
+  cutOff: boolean
   /** Tool calls in this turn. */
   tools: number
   /** The last assistant message has text. */
@@ -43,6 +47,7 @@ export function ending(turn: readonly TurnMessage[]): Ending {
   const called = parts.some((part) => part.type === "tool")
   return {
     thinkingOnly: last !== undefined && thought && !called && text === "",
+    cutOff: last?.finish === "length",
     tools: assistants.reduce((sum, message) => sum + (message.content ?? []).filter((part) => part.type === "tool").length, 0),
     reported: text !== "",
     disclaims: DISCLAIMS.test(text),
@@ -54,6 +59,9 @@ const DISCLAIMS =
   /\b(i (do not|don't|cannot|can't|am unable to|am not able to)( directly)? (have (the )?(ability|capability|access)|access|read|see|open|modify|edit|run|execute|browse)|as an ai\b|i('m| am) (just )?a (text-based|language model))/i
 
 export const THINKING_ONLY = `Your last turn ended after thinking, with no reply and no tool call, so nothing reached the user. Continue from where your thinking got to: take the next step, or give your answer.`
+
+/** A reasoning model that spent its whole reply on thinking: asking it to continue just repeats that, so ask for less. */
+export const THOUGHT_TOO_LONG = `Your thinking used up the whole reply before you answered or called a tool, so nothing happened. Don't plan the whole task at once. Think briefly, then make one tool call for the very next step; you can plan the rest as results come in.`
 
 export const NO_REPORT = `You ran several tools this turn and ended without saying anything. Tell the user what you found and did, in a few lines, and what is left if anything.`
 

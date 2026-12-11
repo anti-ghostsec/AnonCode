@@ -3,7 +3,9 @@
 import { existsSync, readFileSync } from "node:fs"
 import { writeFile } from "node:fs/promises"
 import path from "node:path"
-import { agent, type Arm, BENCH, type Body, messages, model, type Reply, settle, textOf } from "./lib"
+import { agent, type Arm, BENCH, type Body, messages, model, pinCores, type Reply, settle, textOf } from "./lib"
+
+pinCores()
 
 type Result = { scenario: string; arm: Arm; ok: boolean; outcome: string; toolCalls: number; failingCalls: number; requests: number; kbSent: number; seconds: number }
 

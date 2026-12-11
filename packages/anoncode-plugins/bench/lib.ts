@@ -66,17 +66,57 @@ function stream(reply: Reply) {
   return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`
 }
 
-export type Model = { url: string; requests: Body[]; last: () => number; stop: () => void; bytes: () => number; usage?: () => { input: number; output: number; cached: number } }
+export type Model = { url: string; requests: Body[]; last: () => number; stop: () => void; bytes: () => number; usage?: () => { input: number; output: number; cached: number }; waited?: () => number }
 
 /**
  * Forwards to a real model on Venice and records what passes: request bytes and the token usage in each streamed
  * reply. The agent is told the model is "test/scripted"; the proxy swaps in the real model's id.
  */
+/** The OpenAI-compatible endpoint real runs go to: Venice by default, or e.g. a local freellmpool. */
+export const API_URL = (process.env.BENCH_API_URL ?? "https://api.venice.ai/api/v1").replace(/\/$/, "")
+
+/**
+ * Keeps the bench, and every agent and test it starts (they inherit it), on four cores at low priority, so a run can't
+ * load the whole machine. BENCH_CORES changes the set; BENCH_CORES=all turns it off.
+ */
+export function pinCores() {
+  const cores = process.env.BENCH_CORES ?? "0-3"
+  if (cores === "all") return
+  const pin = Bun.spawnSync(["taskset", "-a", "-cp", cores, String(process.pid)], { stdout: "pipe", stderr: "pipe" })
+  if (pin.exitCode !== 0) throw new Error(`could not pin the bench to cores ${cores}: ${pin.stderr}`)
+  Bun.spawnSync(["renice", "-n", "10", "-p", String(process.pid)], { stdout: "pipe", stderr: "pipe" })
+}
+
+/** Seconds between upstream requests, across every run in this bench (BENCH_MIN_GAP): free endpoints allow about one
+ * request every 15-45 s per IP. */
+const MIN_GAP_MS = Number(process.env.BENCH_MIN_GAP ?? 0) * 1000
+let nextSlot = 0
+async function slot() {
+  const now = Date.now()
+  const at = Math.max(now, nextSlot)
+  nextSlot = at + MIN_GAP_MS
+  if (at > now) await Bun.sleep(at - now)
+}
+
+/** A rate limit rather than a bad key or no credit: free tiers answer 402 "Free limit reached… Retry after 45s". */
+function rateLimited(status: number, text: string) {
+  return status === 429 || (status === 402 && /limit|retry after/i.test(text))
+}
+
+function retryAfter(response: Response, text: string) {
+  const header = Number(response.headers.get("retry-after"))
+  const said = Number(/retry after (\d+)/i.exec(text)?.[1])
+  return Math.min(120, header || said || 30) * 1000
+}
+
 export function proxy(realModel: string, keyFile: string): Model {
   const key = require("node:fs").readFileSync(keyFile, "utf8").trim()
   const requests: Body[] = []
   let last = Date.now()
   let bytes = 0
+  let waited = 0
+  // While a reply is still coming, the agent is not quiet.
+  let inflight = 0
   const usage = { input: 0, output: 0, cached: 0 }
   const server = Bun.serve({
     hostname: "127.0.0.1",
@@ -84,6 +124,16 @@ export function proxy(realModel: string, keyFile: string): Model {
     idleTimeout: 255,
     async fetch(request) {
       if (request.method !== "POST" || !new URL(request.url).pathname.endsWith("/chat/completions")) return new Response("Not found", { status: 404 })
+      inflight++
+      try {
+        return await forward(request)
+      } finally {
+        inflight--
+        last = Date.now()
+      }
+    },
+  })
+  async function forward(request: Request): Promise<Response> {
       const raw = await request.text()
       bytes += raw.length
       const body = JSON.parse(raw)
@@ -92,18 +142,31 @@ export function proxy(realModel: string, keyFile: string): Model {
       body.model = realModel
       if (body.stream) body.stream_options = { include_usage: true }
       let upstream: Response | undefined
-      for (let attempt = 0; attempt < 4; attempt++) {
-        upstream = await fetch("https://api.venice.ai/api/v1/chat/completions", { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => undefined)
-        if (upstream && upstream.status !== 429 && upstream.status < 500) break
-        await Bun.sleep(2_000 * (attempt + 1))
+      for (let attempt = 0; attempt < 10; attempt++) {
+        const before = Date.now()
+        await slot()
+        const queued = Date.now() - before
+        upstream = await fetch(`${API_URL}/chat/completions`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/json" }, body: JSON.stringify(body) }).catch(() => undefined)
+        let pause = 0
+        if (!upstream || upstream.status >= 500) pause = 3_000 * (attempt + 1)
+        else if (rateLimited(upstream.status, await upstream.clone().text())) pause = retryAfter(upstream, await upstream.clone().text())
+        if (!pause) {
+          waited += queued
+          break
+        }
+        await Bun.sleep(pause)
+        // Waiting on the endpoint is not the agent being quiet, and is not counted as the agent's time.
+        waited += Date.now() - before
+        last = Date.now()
       }
       if (!upstream) return new Response("upstream failed", { status: 502 })
-      if (upstream.status === 402 || upstream.status === 401) {
+      if ((upstream.status === 402 || upstream.status === 401) && !rateLimited(upstream.status, await upstream.clone().text())) {
         // Out of credit or a bad key: every later run would fail the same way, so the bench stops.
-        console.error(`bench: Venice said ${upstream.status}: ${(await upstream.clone().text()).slice(0, 200)}`)
+        console.error(`bench: ${API_URL} said ${upstream.status}: ${(await upstream.clone().text()).slice(0, 200)}`)
         process.exit(3)
       }
       const text = await upstream.text()
+      if (process.env.BENCH_DUMP) require("node:fs").appendFileSync(process.env.BENCH_DUMP, JSON.stringify({ request: body, status: upstream.status, response: text.slice(0, 20_000) }) + "\n")
       last = Date.now()
       const add = (found: any) => {
         if (!found) return
@@ -118,9 +181,8 @@ export function proxy(realModel: string, keyFile: string): Model {
         } catch {}
       }
       return new Response(text, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "text/event-stream" } })
-    },
-  })
-  return { url: `http://127.0.0.1:${server.port}/v1`, requests, last: () => last, stop: () => server.stop(true), bytes: () => bytes, usage: () => usage }
+  }
+  return { url: `http://127.0.0.1:${server.port}/v1`, requests, last: () => (inflight > 0 ? Date.now() : last), stop: () => server.stop(true), bytes: () => bytes, usage: () => usage, waited: () => waited }
 }
 
 /** Serves the policy; every request body is kept, with the bytes the agent sent. */
