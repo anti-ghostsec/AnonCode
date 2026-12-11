@@ -87,6 +87,16 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   <id>` withdraws one.
 - **inspect agent.** A read-only subagent for going through big files or logs without filling
   the chat.
+- **Subagents side by side.** A subagent started with `isolation: "worktree"` works in its own
+  git checkout, a copy of the folder as it is (uncommitted edits included); `subagent_merge`
+  brings its changes in all at once or not at all. Subagents sharing the folder hold leases on
+  the files they edit, so another agent can't clobber them meanwhile. A parent and its
+  subagents see each other's findings (checks, failures, files changed).
+- **Campaigns.** `/campaign <task>` splits a big task into parts that change different files,
+  runs them at once in separate checkouts, merges them, and has the agent check the whole.
+- **Repository map.** The `repo_map` tool lists the project's files with what each defines
+  and where, so the agent goes straight to the lines it needs.
+- **Outside content.** Web fetch and search results are marked as data, not instructions.
 
 The reviewer loop also gained checkable goals, a verifier that must confirm "done", a
 strategist and a wrap-up before limits: see the [loop README](../packages/anoncode-plugins/loop/README.md).

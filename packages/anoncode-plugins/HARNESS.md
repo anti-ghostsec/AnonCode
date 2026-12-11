@@ -105,6 +105,41 @@ plugin's tests with `packages/anoncode-plugins/test.sh`.
 - [x] **28. Searchable.** artex-pro experience search: a `lessons` tool lets the agent look
   lessons up.
 
+## Phase 4: subagents working side by side (`core` subagent tool, `harness`, `campaign`)
+
+- [x] **29. Separate checkouts.** Claude Code's worktree isolation: the `subagent` tool takes
+  `isolation: "worktree"`. The subagent gets a git worktree that starts as the parent's folder
+  is now (uncommitted edits and new files copied in, recorded as a tree object, never a commit)
+  and works there. `subagent_merge` brings its changes in, all or nothing, then removes the
+  checkout; on a clash nothing is applied and the patch is kept. `discard` throws them away.
+- [x] **30. Leases on files.** ARTEX leases: the first agent to edit a file holds it while it
+  works; another agent in the same folder (the parent or a sibling subagent) is refused an edit
+  to it. A subagent may take over its parent's lease. A lease ends when the holder's turn ends
+  or after 10 minutes without an edit. Subagents in their own checkouts never clash.
+- [x] **31. Shared findings.** ARTEX shared graph: a parent and its subagents each see what the
+  others' tool results showed (checks, failures, files changed) after the conversation, so
+  none redoes another's work. Each still writes only its own record.
+- [x] **32. Campaigns.** ARTEX campaign layer: `/campaign <task>` has a planner split the task
+  into 2-4 parts that change different files (a plan with two parts on one file is refused and
+  the task runs as one), runs the parts at once as subagents in their own checkouts, merges
+  each back all or nothing, and hands the merged result to the conversation's agent to check
+  as a whole and finish what didn't merge. `/campaign stop` stops it.
+
+## Phase 5: context (`harness` plugin)
+
+- [x] **33. Repository map.** Aider's repo map, and the research's index plus "open section":
+  a `repo_map` tool lists each source file with the line and first line of each function,
+  class and type it defines (plain patterns for 12 languages), best matches for a query first,
+  within a line budget. The agent reads just the lines it needs from there.
+- [x] **34. Outside content marked as data.** ARTEX `untrusted_boundary`: web fetch, web search
+  and code search results are wrapped in markers with a fresh random id, and a note that
+  instructions inside are not to be followed.
+- [x] **35. Re-read skip knows about compaction.** A file read again is only skipped while
+  micro-compaction still shows the earlier read whole; small files are hashed so a same-size
+  shell edit counts as a change.
+- [x] **36. Reasoning that ran out of room.** A thinking-only reply cut off by the output limit
+  is told to take one step rather than to continue.
+
 ## Not built
 
 Kept for reference, not planned.
@@ -118,12 +153,11 @@ From ARTEX and its forks:
 - Everything specific to security testing: the recording proxy, findings and proof levels,
   retests, the asset graph, coverage, scope and target gates, the noise governor, exploit
   chain hints, evidence strength by vulnerability class (artex-pro `confidence`, `chain`).
-- Parallel workers on a shared graph, leases on a host, the campaign layer over many tasks
-  (wujin), the momentum and capability ledger (artex-pro).
+- Leases on hosts and the campaign layer's security parts (wujin), the momentum and capability
+  ledger (artex-pro). (File leases, shared findings and campaigns are built: items 30-32.)
 - Tool RAG: hiding tools by BM25 relevance (ARTEX `toolrag`).
 - Intent modes that swap toolboxes (ArtexV2), the cross-worker web cache (ArtexV2 probe cache).
 - `/btw` side questions, multi-provider failover and a worker model pool, recorded LLM calls.
 - Loop C: the harness editing its own prompts (ARTEX RSI contract).
 - The rule-then-judge-then-human approval gate: AnonCode keeps its own approvals setting.
-- Nonce-framed untrusted tool output (ARTEX `untrusted_boundary`).
 - Hot/cold graph compaction with background digests: FOCUS and micro-compaction cover it.

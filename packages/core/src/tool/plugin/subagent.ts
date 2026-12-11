@@ -13,6 +13,8 @@ import { Session } from "../../session.js"
 import { SessionSchema } from "../../session/schema.js"
 import { SubagentCompletion } from "../../session/subagent-completion.js"
 import { SubagentJob } from "../../session/subagent-job.js"
+import { AbsolutePath } from "@opencode/schema/schema"
+import { SubagentCheckout } from "./subagent-checkout.js"
 
 export const name = "subagent"
 
@@ -41,6 +43,10 @@ export const Input = Schema.Struct({
   sessionID: Schema.optionalKey(SessionSchema.ID).annotate({
     description: "Send a follow-up to an existing subagent, running or finished. Omit to start a new one.",
   }),
+  isolation: Schema.optionalKey(Schema.Literals(["worktree"])).annotate({
+    description:
+      'Set "worktree" to give a new subagent its own git checkout, a copy of this folder as it is now (uncommitted edits included), so it can\'t clash with your edits or other subagents\'. Use it for subagents that edit files while others run. When it finishes, bring its changes in with subagent_merge.',
+  }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
       "Run the subagent in the background and return immediately. You will be notified when it completes. DO NOT sleep, poll, or proactively check on its progress.",
@@ -59,7 +65,14 @@ export const description = [
   "Foreground (default) runs the subagent to completion and returns its final response.",
   "Background mode (background=true) launches it asynchronously and returns immediately; you are notified when it finishes.",
   "Use background only for independent work that can run while you continue elsewhere.",
+  'Subagents that edit files while you or other subagents also edit should get isolation "worktree": each then works in its own checkout, and you bring the changes in with subagent_merge.',
 ].join("\n")
+
+const MergeInput = Schema.Struct({
+  sessionID: SessionSchema.ID.annotate({ description: "The subagent whose checkout to bring in" }),
+  discard: Schema.optionalKey(Schema.Boolean).annotate({ description: "Throw its changes away instead of bringing them in" }),
+})
+const MergeOutput = Schema.Struct({ applied: Schema.Boolean, files: Schema.Array(Schema.String), output: Schema.String })
 
 export const Plugin = {
   id: "opencode.tool.subagent",
@@ -181,6 +194,22 @@ export const Plugin = {
                 )
               }
 
+              const isolated = existing === undefined && input.isolation === "worktree"
+              const checkout = isolated
+                ? yield* Effect.gen(function* () {
+                    if (!SubagentCheckout.isRepository(parent.location.directory))
+                      return yield* new ToolFailure({ message: 'isolation "worktree" needs a git repository; this folder is not one. Run the subagent without it.' })
+                    const created = yield* ctx.worktree
+                      .create({ projectID: ctx.location.project.id, name: `subagent-${input.description.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 30) || "work"}` })
+                      .pipe(Effect.mapError((error) => new ToolFailure({ message: "Could not create the subagent's checkout", error })))
+                    yield* Effect.try({
+                      try: () => SubagentCheckout.prepare(parent.location.directory, created.directory),
+                      catch: (error) => new ToolFailure({ message: `Could not copy this folder's state into the subagent's checkout: ${String(error).slice(0, 300)}` }),
+                    })
+                    return created.directory
+                  })
+                : undefined
+
               const model = override ?? agent.model ?? parent.model
               const child =
                 existing ??
@@ -197,6 +226,11 @@ export const Plugin = {
                     ),
                   ))
 
+              if (checkout !== undefined)
+                yield* sessions
+                  .move({ sessionID: child.id, directory: AbsolutePath.make(checkout) })
+                  .pipe(Effect.mapError((error) => new ToolFailure({ message: `Could not move the subagent into its checkout ${checkout}`, error })))
+
               const background = input.background === true
               yield* context.progress({ sessionID: child.id, status: "running" })
 
@@ -207,7 +241,13 @@ export const Plugin = {
                   sessionID: child.id,
                   text:
                     existing === undefined
-                      ? ["You are a subagent spawned by another session.", input.prompt].join("\n")
+                      ? [
+                          "You are a subagent spawned by another session.",
+                          ...(checkout === undefined
+                            ? []
+                            : [`You work in your own checkout of the project, ${checkout}, a copy of the parent's folder. Make your changes there; the parent brings them in when you finish. Don't commit.`]),
+                          input.prompt,
+                        ].join("\n")
                       : input.prompt,
                   ...(background && existing === undefined ? { resume: false } : {}),
                 })
@@ -226,9 +266,12 @@ export const Plugin = {
               }
               yield* subagents.start(recovery)
 
+              const mergeNote = (sessionID: SessionSchema.ID) =>
+                `It works in its own checkout (${checkout}). When it has finished, bring its changes into this folder with subagent_merge (sessionID: ${sessionID}), or throw them away with discard.`
               if (background) {
                 yield* subagents.background(recovery)
-                return backgroundResult(child.id)
+                const result = backgroundResult(child.id)
+                return checkout === undefined ? result : { ...result, output: `${result.output}\n${mergeNote(child.id)}` }
               }
 
               const result = yield* jobs.block({ id: child.id, sessionID: context.sessionID }).pipe(
@@ -249,10 +292,15 @@ export const Plugin = {
                 })
               if (result?.info.status === "cancelled")
                 return yield* new ToolFailure({ message: `Subagent cancelled (sessionID: ${child.id})` })
+              const checkoutDirectory = checkout ?? (existing !== undefined && existing.location.directory !== parent.location.directory ? existing.location.directory : undefined)
+              const changed =
+                checkoutDirectory === undefined
+                  ? ""
+                  : `\n\n${SubagentCheckout.summary(checkoutDirectory)} Bring the changes into this folder with subagent_merge (sessionID: ${child.id}), or throw them away with discard.`
               return {
                 sessionID: child.id,
                 status: "completed" as const,
-                output: result?.info.output ?? SubagentCompletion.NO_TEXT,
+                output: (result?.info.output ?? SubagentCompletion.NO_TEXT) + changed,
               }
             }).pipe(
               Effect.map((output) => ({
@@ -264,6 +312,54 @@ export const Plugin = {
                 metadata: { sessionID: output.sessionID, status: output.status },
               })),
             ),
+        }),
+      )
+      .pipe(Effect.orDie)
+
+    yield* ctx.tool
+      .transform((editor) =>
+        editor.add({
+          name: "subagent_merge",
+          options: { codemode: false, permission: "edit" },
+          description:
+            'Bring a finished subagent\'s changes from its own checkout (isolation "worktree") into this folder, then remove the checkout. All of it applies, or none of it does: if your files changed in the same places meanwhile, nothing is applied and the patch is kept for you to look at. With discard, the checkout is removed and its changes thrown away.',
+          input: MergeInput,
+          output: MergeOutput,
+          execute: (input, context) =>
+            Effect.gen(function* () {
+              const parent = yield* sessions.get(context.sessionID).pipe(Effect.mapError((error) => new ToolFailure({ message: `Session not found: ${context.sessionID}`, error })))
+              const child = yield* sessions.get(input.sessionID).pipe(Effect.mapError((error) => new ToolFailure({ message: `Subagent session not found: ${input.sessionID}`, error })))
+              if (child.parentID !== context.sessionID) return yield* new ToolFailure({ message: `Session ${child.id} is not a subagent of this session` })
+              const checkout = child.location.directory
+              if (checkout === parent.location.directory) return yield* new ToolFailure({ message: "That subagent worked in this folder, not in its own checkout: its changes are already here." })
+              const running = yield* jobs.get(child.id)
+              if (running?.status === "running")
+                return yield* new ToolFailure({ message: "That subagent is still running. Wait for the notice that it finished." })
+              const remove = ctx.worktree
+                .remove({ projectID: ctx.location.project.id, directory: AbsolutePath.make(checkout), force: true })
+                .pipe(Effect.catch(() => Effect.void))
+              if (input.discard === true) {
+                yield* remove
+                return { output: { applied: false, files: [], output: "discarded" }, content: `Threw away the changes in ${checkout} and removed it.` }
+              }
+              const found = yield* Effect.try({ try: () => SubagentCheckout.changes(checkout), catch: (error) => new ToolFailure({ message: String(error).slice(0, 300) }) })
+              if (found.files.length > 0)
+                yield* permission.assert({ action: "edit", resources: found.files, save: ["*"], ...Permission.invocation(context) })
+              const merged = yield* Effect.try({
+                try: () => SubagentCheckout.merge(checkout, parent.location.directory),
+                catch: (error) => new ToolFailure({ message: `Could not apply the changes: ${String(error).slice(0, 300)}` }),
+              })
+              if (!merged.applied)
+                return {
+                  output: { applied: false, files: merged.files, output: merged.reason },
+                  content: `Nothing applied: the subagent's changes clash with this folder.\n${merged.reason}\nIts patch is kept at ${merged.patchFile}, and its checkout at ${checkout}. Look at both, then apply what you need by hand, or merge again after undoing the clash.`,
+                }
+              yield* remove
+              return {
+                output: { applied: true, files: merged.files, output: "applied" },
+                content: merged.files.length === 0 ? "The subagent changed no files. Its checkout is removed." : `Applied the subagent's changes to ${merged.files.length} file(s): ${merged.files.join(", ")}. Its checkout is removed. Check the result (run the tests).`,
+              }
+            }).pipe(Effect.mapError((error) => (error instanceof ToolFailure ? error : new ToolFailure({ message: "Could not merge the subagent's changes", error })))),
         }),
       )
       .pipe(Effect.orDie)

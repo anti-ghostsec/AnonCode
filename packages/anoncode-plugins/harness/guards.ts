@@ -54,6 +54,10 @@ export function refusal(guards: State, tool: string, input: unknown) {
   const failed = guards.failures[callSignature(tool, input)]
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`
+  // Polling is a cycle too, but its own message says what to do instead, so it is checked first.
+  const command = pollingCommand(tool, input)
+  if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
+    return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
   const period = cycle(guards.recent ?? [], callSignature(tool, input))
   if (period)
     return period === 1
@@ -62,9 +66,6 @@ export function refusal(guards: State, tool: string, input: unknown) {
   const killer = killsAgent(tool, input)
   if (killer)
     return `Refused: "${clip(killer, 80)}" stops every process with that name, and the agent you are running in is one of them (it runs on bun), so this would end the session. Stop only your own process: by its PID (\`kill <pid>\`; \`$!\` right after starting it with &), by its port (\`fuser -k 3917/tcp\`), or by its script (\`pkill -f server.js\`).`
-  const command = pollingCommand(tool, input)
-  if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
-    return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
   return undefined
 }
 

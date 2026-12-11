@@ -16,6 +16,16 @@ file, claiming "done" in a loop without doing it) and follows whatever the agent
 This checks that each mechanism works in the real agent; it says nothing about how often a
 real model makes the mistake.
 
+## The subagent and context features, scripted
+
+```sh
+bun features.ts          # all four, or: bun features.ts campaign
+```
+
+Checks in the real agent, current plugins only: a subagent in its own checkout and its merge,
+a file lease between the parent and a running subagent, a two-part campaign, and the
+repository map.
+
 ## Real model, through Venice or any OpenAI-compatible endpoint
 
 ```sh

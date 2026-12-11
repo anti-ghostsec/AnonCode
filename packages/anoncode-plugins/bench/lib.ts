@@ -217,7 +217,7 @@ export async function agent(arm: Arm, llm: string, env: Record<string, string> =
   const home = path.join(root, "home")
   for (const dir of [work, home, path.join(home, "data"), path.join(home, "config"), path.join(home, "state"), path.join(root, "cache"), path.join(root, "tmp")]) await mkdir(dir, { recursive: true })
   const pluginRoot = arm === "base" ? await basePlugins() : path.join(REPO, "packages/anoncode-plugins")
-  const names = ["loop", "focus", "privacy", "tidy", "limits", "harness"].filter((name) => require("node:fs").existsSync(path.join(pluginRoot, name)))
+  const names = ["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign"].filter((name) => require("node:fs").existsSync(path.join(pluginRoot, name)))
   const modelInfo = { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: { input: 0, output: 0 }, limit: { context: 128_000, output: 8_000 }, name: "Scripted" }
   const config: Record<string, unknown> = {
     plugins: names.map((name) => path.join(pluginRoot, name)),

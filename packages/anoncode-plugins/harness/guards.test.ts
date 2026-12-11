@@ -87,3 +87,10 @@ test("errors that differ only in exit code are different failures", () => {
   expect(Guards.normalizeError("failed with exit code 1 after 2.3s")).not.toBe(Guards.normalizeError("failed with exit code 2 after 2.3s"))
   expect(Guards.normalizeError("failed with exit code 1 after 2.3s")).toBe(Guards.normalizeError("failed with exit code 1 after 9.1s"))
 })
+
+test("a polling loop gets the polling refusal, not the generic cycle one", () => {
+  let guards = Guards.fresh()
+  const call = { command: "sleep 1 && cat status.txt" }
+  for (let i = 0; i < 3; i++) guards = Guards.after(guards, "shell", call, false)
+  expect(Guards.refusal(guards, "shell", call)).toContain("Polling does not make it finish sooner")
+})

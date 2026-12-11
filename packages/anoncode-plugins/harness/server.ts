@@ -3,8 +3,12 @@ import path from "node:path"
 import { Plugin } from "@opencode/plugin"
 import { Bridge } from "./bridge"
 import { Compact } from "./compact"
+import { Family } from "./family"
+import { Leases } from "./leases"
+import { Untrusted } from "./untrusted"
 import { Guards } from "./guards"
 import { Lessons } from "./lessons"
+import { RepoMap } from "./repomap"
 import { TaskRecord } from "./record"
 import { Turns } from "./turns"
 
@@ -51,8 +55,20 @@ export default Plugin.define({
       const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false } }
       sessions.set(sessionID, session)
       Bridge.setRecord(sessionID, session.record)
+      if (!Bridge.sessionInfo(sessionID)) {
+        const info = (await Promise.resolve()
+          .then(() => ctx.session.get({ sessionID }))
+          .catch(() => undefined)) as { parentID?: string; title?: string; location?: { directory?: string } } | undefined
+        Bridge.setSession(sessionID, {
+          parentID: info?.parentID,
+          label: info?.parentID ? `subagent "${info.title ?? sessionID}"` : "the main agent",
+          directory: info?.location?.directory,
+        })
+      }
       return session
     }
+    /** The folder a session works in: a subagent in its own checkout works somewhere other than the project. */
+    const folderOf = (sessionID: string) => Bridge.sessionInfo(sessionID)?.directory ?? work
     const saveRecord = async (sessionID: string, session: Session) => {
       Bridge.setRecord(sessionID, session.record)
       await ctx.storage.set(`record:${sessionID}`, session.record)
@@ -64,6 +80,13 @@ export default Plugin.define({
       const reason = Guards.refusal(session.guards, event.tool, event.input)
       if (!reason) {
         session.refusals = 0
+        // Leases: an edit to a file another agent in this folder is editing right now is refused. Not counted as a
+        // repeat refusal: waiting for the other agent is a fair reason to try again later.
+        const label = Bridge.sessionInfo(event.sessionID)?.label ?? "another agent"
+        for (const file of Leases.targets(event.tool, event.input)) {
+          const holder = Leases.claim(Bridge.leases(), resolve(folderOf(event.sessionID), file), event.sessionID, label, Date.now(), Bridge.sessionInfo(event.sessionID)?.parentID)
+          if (holder) throw new Error(Leases.REFUSED(file, holder))
+        }
         return
       }
       session.refusals++
@@ -95,12 +118,12 @@ export default Plugin.define({
       // as the error, so the same build failing the same way is caught like any other repeated failure.
       const exited = failed ? undefined : shellFailure(event.tool, event.result.output)
       session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited)
-      for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(work, file))
+      for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(folderOf(event.sessionID), file))
       if (!failed && Compact.REFETCHABLE.has(event.tool)) session.guards = Guards.refetchable(session.guards)
       if (event.tool === "read" && !failed) {
         const input = (event.input ?? {}) as { path?: unknown; offset?: unknown; limit?: unknown }
         if (typeof input.path === "string") {
-          const file = resolve(work, input.path)
+          const file = resolve(folderOf(event.sessionID), input.path)
           const info = await stat(file).catch(() => undefined)
           if (info?.isFile()) {
             const key = `${file}#${String(input.offset ?? "")}:${String(input.limit ?? "")}`
@@ -124,6 +147,8 @@ export default Plugin.define({
           }
         }
       }
+      if (!failed && Untrusted.applies(event.tool))
+        event.result = { ...event.result, content: Untrusted.wrap(event.result.content, Untrusted.sourceOf(event.tool, event.input)) as typeof event.result.content }
       await saveRecord(event.sessionID, session)
     })
 
@@ -138,7 +163,8 @@ export default Plugin.define({
       const focus = [goals.find((goal) => !goal.met)?.text, lastUserText(messages)].filter(Boolean).join("\n")
       const brief = TaskRecord.brief(session.record, focus, goals)
       const learned = lessonMode === "use" ? Lessons.block(Lessons.search(await allLessons(), focus, 6)) : ""
-      const note = [brief, learned].filter(Boolean).join("\n\n")
+      const shared = Family.brief(Bridge.family(event.sessionID))
+      const note = [brief, shared, learned].filter(Boolean).join("\n\n")
       if (!note) return
       const text = `<harness_note>\n${note}\n</harness_note>`
       const last = messages.at(-1)
@@ -162,6 +188,8 @@ export default Plugin.define({
 
     // Stop checks, when no loop runs: a turn that ended thinking-only, silent after work, or with open todos or goals.
     await ctx.session.hook("experimental.idle", async (event) => {
+      // The turn ended: the files it was editing are free for the other agents.
+      Leases.release(Bridge.leases(), event.sessionID)
       if (Bridge.loopActive(event.sessionID)) return
       if (event.background.some((work) => work.sessionID === event.sessionID)) return
       const session = await load(event.sessionID)
@@ -221,6 +249,28 @@ export default Plugin.define({
 
     await ctx.tool.transform((editor) => {
       editor.add({
+        name: "repo_map",
+        // A direct tool, not only reachable from code mode: it is meant to be the first thing a model reaches for.
+        options: { codemode: false },
+        description:
+          "A map of the project's source files: each file with its length and the line number and first line of each function, class and type it defines. Use it first to find where things are, instead of reading file after file; then read just the lines you need (read with an offset at the line number shown). Give a query (names or words) to see the files that match first, or a path to map one folder.",
+        input: {
+          type: "object",
+          properties: {
+            query: { type: "string", description: "Names or words to look for; matching files come first" },
+            path: { type: "string", description: "A folder to map instead of the whole project" },
+          },
+        },
+        execute: async (input, context) => {
+          const value = (input ?? {}) as { query?: unknown; path?: unknown }
+          const base = folderOf(context.sessionID)
+          const root = typeof value.path === "string" && value.path.trim() ? resolve(base, value.path.trim()) : base
+          const listed = Bun.spawnSync(["git", "-C", root, "ls-files", "--cached", "--others", "--exclude-standard"], { stdout: "pipe", stderr: "pipe" })
+          const list = listed.exitCode === 0 ? listed.stdout.toString().split("\n").filter(Boolean) : undefined
+          return { content: RepoMap.render(RepoMap.build(root, list), typeof value.query === "string" ? value.query : "") }
+        },
+      })
+      editor.add({
         name: "task_record",
         description:
           "Look up the task record: facts about this conversation's work written only from tool results (files changed, commands and their exit status, test and build results, failures, todos). Give part of a key or text to filter, or nothing for all. Use it to check what really happened before claiming something is done.",
@@ -273,6 +323,8 @@ export default Plugin.define({
     void (async () => {
       for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: controller.signal })) {
         sessions.delete(event.data.sessionID)
+        Leases.release(Bridge.leases(), event.data.sessionID)
+        Bridge.forgetSession(event.data.sessionID)
         Bridge.setGoals(event.data.sessionID, undefined)
         await ctx.storage.remove(`record:${event.data.sessionID}`)
       }
