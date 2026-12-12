@@ -185,6 +185,17 @@ struct App {
     /// Shared by every project; sealed in the app's vault.
     settings: Settings,
     show_settings: bool,
+    /// The Plugins window: open, what it lists, the path typed or dropped to import, a new plugin's name, its last
+    /// message, the plugin waiting for "remove" to be confirmed, and whether a change needs projects reopened.
+    show_plugins: bool,
+    plugin_list: Vec<crate::plugins::PluginInfo>,
+    plugin_path: String,
+    plugin_new: String,
+    plugin_note: String,
+    plugin_remove: Option<String>,
+    plugins_changed: bool,
+    /// The AnonCode folder and its `.anoncode` folder.
+    folders: (PathBuf, PathBuf),
     /// The agent settings the open projects were started with.
     started_with: Option<AgentPart>,
     /// When the user last did anything, for the auto-lock.
@@ -448,7 +459,16 @@ impl App {
         });
         let (tx, rx) = channel();
         let has_login = manager.has_login();
+        let folders = manager.folders();
         App {
+            show_plugins: false,
+            plugin_list: Vec::new(),
+            plugin_path: String::new(),
+            plugin_new: String::new(),
+            plugin_note: String::new(),
+            plugin_remove: None,
+            plugins_changed: false,
+            folders,
             manager: Arc::new(Mutex::new(manager)),
             tx,
             rx,
@@ -895,6 +915,10 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 self.settings_button(ui);
+                if ui.selectable_label(self.show_plugins, "Plugins").on_hover_text("See, turn off, import, export and make plugins").clicked() {
+                    self.show_plugins = !self.show_plugins;
+                    self.plugin_list = crate::plugins::list(&self.folders.0, &self.folders.1);
+                }
                 ui.separator();
                 let id = self.selected.clone();
                 if !self.creating && self.tabs.contains_key(&id) {
@@ -1169,6 +1193,16 @@ impl App {
                 ui.radio_value(&mut self.settings.lessons, LessonMode::Use, "keep and send")
                     .on_hover_text("Lessons that match the task are sent with each request as reference notes, and the agent can search them.");
             });
+            egui::CollapsingHeader::new("Instructions for every chat").id_salt("instructions").show(ui, |ui| {
+                ui.label(RichText::new("Sent with every request, in every project. /prompt <text> adds instructions for one chat.").weak());
+                let mut text = self.settings.instructions_text().to_string();
+                if ui.add(TextEdit::multiline(&mut text).desired_rows(8).desired_width(f32::INFINITY).code_editor()).changed() {
+                    self.settings.instructions = if text == crate::plugins::DEFAULT_INSTRUCTIONS { None } else { Some(text) };
+                }
+                if self.settings.instructions.is_some() && ui.small_button("Back to AnonCode's default").clicked() {
+                    self.settings.instructions = None;
+                }
+            });
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
                 .on_hover_text("cargo's registry, npm, bun, pip and Go caches and downloaded tools are kept on disk with each project and sealed when it locks, so big builds don't start from nothing each time. Off: they live in memory and are gone when the project locks.");
             if self.settings.agent_part() != before {
@@ -1216,6 +1250,134 @@ impl App {
         }
         if !open || ctx.input(|i| i.key_pressed(Key::Escape)) {
             self.show_settings = false;
+        }
+    }
+
+    fn plugins_window(&mut self, ctx: &egui::Context) {
+        if !self.show_plugins {
+            return;
+        }
+        let (root, base) = self.folders.clone();
+        let mut open = true;
+        let mut changed = false;
+        let mut reopen = false;
+        let mut refresh = false;
+        let room = (ctx.content_rect().height() - 120.0).max(160.0);
+        egui::Window::new("Plugins").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0]).show(ctx, |ui| {
+          ScrollArea::vertical().id_salt("plugins_scroll").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(520.0);
+            ui.label(RichText::new("Plugins run inside the agent, with the agent's access. Turning one off or adding one takes effect when projects are reopened.").weak());
+            ui.add_space(4.0);
+            for plugin in self.plugin_list.clone() {
+                ui.horizontal(|ui| {
+                    let mut on = !self.settings.disabled_plugins.contains(&plugin.name);
+                    if ui.checkbox(&mut on, RichText::new(&plugin.name).strong()).changed() {
+                        self.settings.disabled_plugins.retain(|n| n != &plugin.name);
+                        if !on {
+                            self.settings.disabled_plugins.push(plugin.name.clone());
+                        }
+                        changed = true;
+                    }
+                    ui.label(RichText::new(if plugin.builtin { "AnonCode" } else { "yours" }).small().weak());
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if !plugin.builtin {
+                            if self.plugin_remove.as_deref() == Some(plugin.name.as_str()) {
+                                if ui.small_button("Really remove").clicked() {
+                                    self.plugin_note = match crate::plugins::remove(&base, &plugin.name) {
+                                        Ok(()) => format!("Removed {}.", plugin.name),
+                                        Err(e) => format!("Could not remove it: {e}"),
+                                    };
+                                    self.plugin_remove = None;
+                                    self.plugins_changed = true;
+                                    refresh = true;
+                                }
+                            } else if ui.small_button("Remove").clicked() {
+                                self.plugin_remove = Some(plugin.name.clone());
+                            }
+                        }
+                        if ui.small_button("Export").on_hover_text("Pack it into one file in Downloads, to share").clicked() {
+                            let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
+                            let dest = if home.join("Downloads").is_dir() { home.join("Downloads") } else { home };
+                            self.plugin_note = match crate::plugins::export(&plugin, &dest) {
+                                Ok(file) => format!("Exported to {}", file.display()),
+                                Err(e) => format!("Could not export it: {e}"),
+                            };
+                        }
+                        if ui.small_button("Folder").on_hover_text("Open its folder to read or edit it").clicked() {
+                            let _ = std::process::Command::new("xdg-open").arg(&plugin.dir).spawn();
+                        }
+                    });
+                });
+                if !plugin.description.is_empty() {
+                    ui.label(RichText::new(&plugin.description).weak().small());
+                }
+            }
+            ui.separator();
+            ui.label("Import a plugin: a folder, or a file someone exported. You can also drop it on this window.");
+            ui.horizontal(|ui| {
+                let field = ui.add(TextEdit::singleline(&mut self.plugin_path).hint_text("Path to the folder or .anoncode-plugin.tar.gz file").desired_width(380.0));
+                edit_menu(&field, &mut self.plugin_path, false);
+                if ui.add_enabled(!self.plugin_path.trim().is_empty(), egui::Button::new("Import")).clicked() {
+                    let path = PathBuf::from(self.plugin_path.trim());
+                    self.plugin_note = match crate::plugins::import(&root, &base, &path) {
+                        Ok(name) => {
+                            self.plugin_path.clear();
+                            self.plugins_changed = true;
+                            refresh = true;
+                            format!("Imported {name}. It runs the next time projects open.")
+                        }
+                        Err(e) => format!("Could not import it: {e}"),
+                    };
+                }
+            });
+            ui.label(RichText::new("Only import plugins from people you trust: a plugin can do anything the agent can.").small().color(ui.visuals().warn_fg_color));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Make your own:");
+                ui.add(TextEdit::singleline(&mut self.plugin_new).hint_text("name").desired_width(160.0));
+                if ui.add_enabled(!self.plugin_new.trim().is_empty(), egui::Button::new("Create")).on_hover_text("A working example plugin to edit: one instruction and one /command").clicked() {
+                    self.plugin_note = match crate::plugins::create(&root, &base, &self.plugin_new) {
+                        Ok(dir) => {
+                            self.plugin_new.clear();
+                            self.plugins_changed = true;
+                            refresh = true;
+                            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                            format!("Made {}. Edit server.ts there, then reopen projects.", dir.display())
+                        }
+                        Err(e) => format!("Could not make it: {e}"),
+                    };
+                }
+                if ui.button("Your plugins folder").clicked() {
+                    let dir = crate::plugins::user_dir(&base);
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                }
+            });
+            if !self.plugin_note.is_empty() {
+                ui.label(RichText::new(&self.plugin_note).weak());
+            }
+            if self.plugins_changed || self.started_with.is_some_and(|s| s != self.settings.agent_part()) {
+                ui.horizontal(|ui| {
+                    ui.colored_label(ui.visuals().warn_fg_color, "Open projects still use the old plugins.");
+                    if ui.button("Reopen them now").clicked() {
+                        reopen = true;
+                    }
+                });
+            }
+          });
+        });
+        if refresh {
+            self.plugin_list = crate::plugins::list(&root, &base);
+        }
+        if changed {
+            self.settings_changed();
+        }
+        if reopen {
+            self.plugins_changed = false;
+            self.reopen_all();
+        }
+        if !open || (!self.show_settings && ctx.input(|i| i.key_pressed(Key::Escape))) {
+            self.show_plugins = false;
         }
     }
 
@@ -2299,8 +2461,14 @@ impl eframe::App for App {
             self.last_input = std::time::Instant::now();
             self.lock_app();
         }
-        // Files dropped on the window are attached to the chat on screen.
-        let dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        // Files dropped on the window are attached to the chat on screen; with the Plugins window open, one is imported.
+        let mut dropped: Vec<PathBuf> = ui.ctx().input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).collect());
+        if self.show_plugins {
+            if let Some(path) = dropped.pop() {
+                self.plugin_path = path.to_string_lossy().into_owned();
+            }
+            dropped.clear();
+        }
         if let (false, Some(tab)) = (dropped.is_empty(), self.tabs.get_mut(&self.selected)) {
             for path in dropped {
                 if path.is_file() && !tab.attachments.contains(&path) {
@@ -2328,6 +2496,7 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.dialogs(&ctx);
         self.settings_window(&ctx);
+        self.plugins_window(&ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

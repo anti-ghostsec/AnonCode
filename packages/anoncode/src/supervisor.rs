@@ -123,6 +123,8 @@ pub fn rename_agent_folders(home: &Path, cache: &Path) -> std::io::Result<()> {
 const MARK_CACHE: &str = "cache-out";
 /// Where the build caches are, inside the sandbox.
 const SANDBOX_CACHE: &str = "/cache";
+/// The user's own plugins (`.anoncode/plugins`), read-only.
+const SANDBOX_PLUGINS: &str = "/opt/anoncode-plugins";
 
 /// Settings shared by every project, sealed in the app's vault.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -160,6 +162,10 @@ pub struct Settings {
     pub context_mode: ContextMode,
     /// Lessons kept from finished loops: not kept, kept but not sent, or sent.
     pub lessons: LessonMode,
+    /// Plugins turned off in the Plugins window (AnonCode's own and the user's, by name).
+    pub disabled_plugins: Vec<String>,
+    /// The user's instructions for every chat. None: AnonCode's default ones.
+    pub instructions: Option<String>,
 }
 
 impl Default for Settings {
@@ -180,6 +186,8 @@ impl Default for Settings {
             auto_lock_minutes: 0,
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,
+            disabled_plugins: Vec::new(),
+            instructions: None,
         }
     }
 }
@@ -188,11 +196,25 @@ impl Settings {
     /// What an agent is started with: changing these takes effect when a
     /// project is opened (or reopened).
     pub fn agent_part(&self) -> AgentPart {
-        (self.sandbox, self.web_fetch, self.web_search, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache, self.context_mode, self.lessons)
+        (self.sandbox, self.web_fetch, self.web_search, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache, self.context_mode, self.lessons, self.extras())
+    }
+
+    /// The instructions every chat gets.
+    pub fn instructions_text(&self) -> &str {
+        self.instructions.as_deref().unwrap_or(crate::plugins::DEFAULT_INSTRUCTIONS)
+    }
+
+    /// The plugins turned off and the instructions, as one number, so a change shows that projects need reopening.
+    fn extras(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.disabled_plugins.hash(&mut hasher);
+        self.instructions.hash(&mut hasher);
+        hasher.finish()
     }
 }
 
-pub type AgentPart = (bool, Access, Access, Approvals, bool, u8, FocusDraft, u8, bool, ContextMode, LessonMode);
+pub type AgentPart = (bool, Access, Access, Approvals, bool, u8, FocusDraft, u8, bool, ContextMode, LessonMode, u64);
 
 /// How much old tool output a chat keeps (the harness plugin's micro-compaction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -299,6 +321,11 @@ fn other(msg: impl Into<String>) -> Error {
 }
 
 impl Manager {
+    /// The AnonCode folder and its `.anoncode` folder.
+    pub fn folders(&self) -> (PathBuf, PathBuf) {
+        (self.cfg.root.clone(), self.cfg.base.clone())
+    }
+
     pub fn new(cfg: Config) -> Result<Manager> {
         create_private_dir(&cfg.base)?;
         Ok(Manager { projects: Projects::new(&cfg.base), cfg, open: BTreeMap::new(), app: None })
@@ -516,11 +543,24 @@ impl Manager {
             }
         }
         path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
-        let plugins: Vec<String> = ["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign"]
-            .iter()
-            .filter(|p| self.cfg.root.join("packages/anoncode-plugins").join(p).is_dir())
-            .map(|p| code.join("packages/anoncode-plugins").join(p).to_string_lossy().into_owned())
+        // AnonCode's own plugins, then the user's, less the ones turned off in the Plugins window.
+        let plugins: Vec<String> = crate::plugins::list(&self.cfg.root, &self.cfg.base)
+            .into_iter()
+            .filter(|p| !settings.disabled_plugins.contains(&p.name))
+            .map(|p| {
+                if p.builtin {
+                    code.join("packages/anoncode-plugins").join(&p.name)
+                } else if sandboxed {
+                    PathBuf::from(SANDBOX_PLUGINS).join(&p.name)
+                } else {
+                    p.dir
+                }
+                .to_string_lossy()
+                .into_owned()
+            })
             .collect();
+        // The instructions for every chat, read by the prompts plugin.
+        fs::write(paths.home.join("instructions.md"), settings.instructions_text())?;
         // Nothing goes to opencode's servers: its hosted models, web search
         // and sharing are off, and models come only from providers the user
         // gives a key. The agent may not fetch web pages either.
@@ -571,6 +611,7 @@ impl Manager {
         let mut env: Vec<(String, String)> = vec![
             ("PATH".into(), path.join(":")),
             ("HOME".into(), home.to_string_lossy().into_owned()),
+            ("ANONCODE_INSTRUCTIONS".into(), home.join("instructions.md").to_string_lossy().into_owned()),
             ("LANG".into(), std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into())),
             ("TERM".into(), "xterm-256color".into()),
             // The agent's own folders (data, config, state, cache, tmp, plans) are named
@@ -671,6 +712,11 @@ impl Manager {
             }
             let exe_s = exe.to_string_lossy().into_owned();
             add(&["--ro-bind", &exe_s, SANDBOX_BIN]);
+            let user_plugins = crate::plugins::user_dir(&self.cfg.base);
+            if user_plugins.is_dir() {
+                let up = user_plugins.to_string_lossy().into_owned();
+                add(&["--ro-bind", &up, SANDBOX_PLUGINS]);
+            }
             for t in &tools {
                 let host = home_dir.join(t).to_string_lossy().into_owned();
                 add(&["--ro-bind", &host, &format!("{SANDBOX_TOOLS}/{t}")]);

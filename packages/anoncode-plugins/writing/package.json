@@ -1,0 +1,10 @@
+{
+  "name": "anoncode-writing",
+  "version": "0.1.0",
+  "description": "Plain, human writing: short rules always, the full guide when you ask for text to sound human",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.ts"
+  }
+}

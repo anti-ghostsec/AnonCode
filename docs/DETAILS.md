@@ -101,6 +101,23 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
 The reviewer loop also gained checkable goals, a verifier that must confirm "done", a
 strategist and a wrap-up before limits: see the [loop README](../packages/anoncode-plugins/loop/README.md).
 
+## Instructions, writing and your own plugins
+
+**Instructions.** Settings has "Instructions for every chat". It starts as AnonCode's default: git rules (no AI credit in commits, the configured identity, commit and push only when asked, no secrets), following each project's own guidelines, and how to work. "Back to AnonCode's default" restores it. `/prompt <text>` adds instructions for the current chat only; `/prompt clear` removes them. The `prompts` plugin puts both into the system prompt of every request.
+
+**Writing.** The `writing` plugin adds a short set of rules to every request: no chatbot openers or closers, no staged run-ups, no stock AI words, lead with the answer. When your message asks for text to sound more human or less like AI, it also adds the full guide (from the MIT-licensed humanizer skill; its licence is in the plugin's folder). `/humanize <text>` asks for that rewrite directly.
+
+**Plugins window.** The Plugins button lists AnonCode's own plugins and yours, each with an on/off switch. Your plugins live in the plugins folder inside AnonCode's data folder, and the window opens it for you. From the window you can:
+
+- create one from a template (a system-prompt line and a `/NAME` command to start from)
+- import a folder or a `.anoncode-plugin.tar.gz` (drop it on the window)
+- export one to Downloads to share it
+- remove one
+
+A plugin runs inside the agent with the agent's access, so import only plugins you trust. Changes take effect when a project is reopened.
+
+**Web search.** "Searching the web" in Settings is Off, Ask each time or Allowed. It uses Exa's public search, which needs no key. The other providers stay off.
+
 ## What's missing
 
 - A diff view, a terminal and renaming chats.

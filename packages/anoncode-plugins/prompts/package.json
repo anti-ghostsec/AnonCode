@@ -1,0 +1,10 @@
+{
+  "name": "anoncode-prompts",
+  "version": "0.1.0",
+  "description": "Your instructions for every chat (Settings) and for one chat (/prompt)",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.ts"
+  }
+}
