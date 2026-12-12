@@ -4,6 +4,7 @@ import { existsSync, readFileSync } from "node:fs"
 import { mkdir, writeFile } from "node:fs/promises"
 import path from "node:path"
 import { HARD } from "./hard"
+import { LONG } from "./long"
 import { agent, type Arm, BASE_REF, BENCH, messages, pinCores, proxy } from "./lib"
 
 const MODEL = process.env.BENCH_MODEL ?? "deepseek-v4-1-flash"
@@ -31,6 +32,9 @@ const SETUP_ENV: { [name: string]: Record<string, string> } = {
   "focus-quick": { ANONCODE_FOCUS: "on", ANONCODE_FOCUS_DRAFT: "quick", ANONCODE_BIN: FOCUS_BIN, ANONCODE_CONTEXT_MODE: "off" },
   "focus-full": { ANONCODE_FOCUS: "on", ANONCODE_FOCUS_DRAFT: "model", ANONCODE_BIN: FOCUS_BIN, ANONCODE_CONTEXT_MODE: "off" },
 }
+// Forwarded into the agent (lib.ts passes only the env it is given): FOCUS's budget and how many recent spans it keeps.
+for (const key of ["ANONCODE_FOCUS_BUDGET", "ANONCODE_FOCUS_KEEP", "ANONCODE_FOCUS_SHARE", "ANONCODE_MASK_KEEP"])
+  if (process.env[key]) for (const env of Object.values(SETUP_ENV)) env[key] = process.env[key]!
 const SETUPS = (process.env.BENCH_SETUPS ?? "").split(",").map((name) => name.trim()).filter(Boolean)
 for (const name of SETUPS) if (!SETUP_ENV[name]) throw new Error(`Unknown setup ${name}: use ${Object.keys(SETUP_ENV).join(", ")}`)
 
@@ -123,7 +127,7 @@ const easy: Task[] = [
 
 /** BENCH_TASKS: only the tasks whose names contain one of these comma-separated words. */
 const only = (process.env.BENCH_TASKS ?? "").split(",").map((word) => word.trim().toLowerCase()).filter(Boolean)
-const tasks: Task[] = (SUITE === "hard" ? (HARD as Task[]) : easy).filter((task) => only.length === 0 || only.some((word) => task.name.toLowerCase().includes(word)))
+const tasks: Task[] = (SUITE === "hard" ? (HARD as Task[]) : SUITE === "long" ? (LONG as Task[]) : easy).filter((task) => only.length === 0 || only.some((word) => task.name.toLowerCase().includes(word)))
 
 function writeFileSyncSafe(file: string, text: string) {
   require("node:fs").writeFileSync(file, text)
@@ -174,6 +178,8 @@ async function once(task: Task, arm: Arm, rep: number, setup?: string): Promise<
       ? {
           focusFired: /Last compression/.test(focus),
           focus: /Last compression: [^\n]*(\\n|\n)?(Decided by [^\n"]*)?/.exec(focus)?.[0]?.replace(/\\n/g, " ").slice(0, 300),
+          focusRaw: focus.slice(0, 400),
+          focusLog: a.log().split("\n").filter((line) => line.includes("anoncode-focus")).slice(-3).join(" | ").slice(0, 400),
           overflowCompactions: transcript.filter((m) => m.type === "compaction").length,
           byKind: llm.byKind!(),
         }

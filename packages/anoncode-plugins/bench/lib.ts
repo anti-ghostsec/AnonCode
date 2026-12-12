@@ -226,10 +226,12 @@ export async function agent(arm: Arm, llm: string, env: Record<string, string> =
   const home = path.join(root, "home")
   for (const dir of [work, home, path.join(home, "data"), path.join(home, "config"), path.join(home, "state"), path.join(root, "cache"), path.join(root, "tmp")]) await mkdir(dir, { recursive: true })
   const pluginRoot = arm === "base" ? await basePlugins() : path.join(REPO, "packages/anoncode-plugins")
-  const names = ["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign"].filter((name) => require("node:fs").existsSync(path.join(pluginRoot, name)))
+  const names = ["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign", "prompts", "writing"].filter((name) => require("node:fs").existsSync(path.join(pluginRoot, name)))
   const modelInfo = { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: { input: 0, output: 0 }, limit: { context: Number(process.env.BENCH_CONTEXT) || 128_000, output: 8_000 }, name: "Scripted" }
   const config: Record<string, unknown> = {
-    plugins: names.map((name) => path.join(pluginRoot, name)),
+    // BENCH_EXTRA_PLUGINS: more plugin folders (comma-separated), as the user's own plugins are added.
+    // BENCH_FOCUS_KEEP: FOCUS's keepRecent option (how many recent steps it never drops), set through the plugin's options.
+    plugins: [...names.map((name) => (name === "focus" && process.env.BENCH_FOCUS_KEEP ? { package: path.join(pluginRoot, name), options: { keepRecent: Number(process.env.BENCH_FOCUS_KEEP) } } : path.join(pluginRoot, name))), ...(process.env.BENCH_EXTRA_PLUGINS ?? "").split(",").filter(Boolean)],
     share: "disabled",
     model: "test/scripted",
     providers: { test: { name: "Test", package: "aisdk:@ai-sdk/openai-compatible", settings: { apiKey: "local", baseURL: llm }, models: { scripted: modelInfo } } },
