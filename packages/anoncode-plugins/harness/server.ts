@@ -176,7 +176,7 @@ export default Plugin.define({
     })
 
     const contextMode = async (model: { providerID: string; id: string }): Promise<Compact.Mode> => {
-      if (mode === "local" || mode === "cloud") return mode
+      if (mode === "local" || mode === "cloud" || mode === "off" || mode === "mask") return mode
       const key = `${model.providerID}/${model.id}`
       if (!windows.has(key)) {
         const listed = await ctx.model.list().catch(() => undefined)

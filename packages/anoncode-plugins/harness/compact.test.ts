@@ -33,3 +33,12 @@ test("auto mode", () => {
   expect(Compact.autoMode("deepseek", undefined, 128_000)).toBe("cloud")
   expect(Compact.autoMode("openai", "https://api.openai.com/v1", undefined)).toBe("cloud")
 })
+
+test("off clears nothing; mask clears every tool's old output, errors too", () => {
+  const msgs = () => [{ role: "tool", content: Array.from({ length: 14 }, (_, i) => result(`r${i}`, i % 2 ? "shell" : "read", `out ${i}`, i === 0 ? "error" : "text")) }]
+  const off = msgs()
+  expect(Compact.microCompact(off as never, "off").cleared).toBe(0)
+  const masked = msgs()
+  expect(Compact.microCompact(masked as never, "mask").cleared).toBe(4)
+  expect((masked[0]!.content[0] as { result: { value: string } }).result.value).toBe(Compact.CLEARED)
+})

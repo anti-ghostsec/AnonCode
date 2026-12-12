@@ -1040,7 +1040,10 @@ impl App {
         let mut changed = false;
         let mut logout = false;
         let mut reopen = false;
+        // On a small screen the settings are taller than the window: they scroll inside it, so every part can be reached.
+        let room = (ctx.content_rect().height() - 120.0).max(160.0);
         egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, -20.0]).show(ctx, |ui| {
+          ScrollArea::vertical().id_salt("settings_scroll").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             ui.set_width(460.0);
             ui.strong("Model providers");
             ui.label(RichText::new("Add a provider's API key once. It is sealed in AnonCode's vault and used by every project.").weak());
@@ -1192,6 +1195,7 @@ impl App {
                 }
                 ui.label(RichText::new("Closing the window does the same.").weak());
             });
+          });
         });
         if changed {
             self.settings_changed();
@@ -1796,7 +1800,8 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
                         }
                     }
                     "reasoning" => {
-                        let body = part["text"].as_str().unwrap_or("");
+                        let cleaned = crate::tidy::thinking(part["text"].as_str().unwrap_or(""));
+                        let body = cleaned.as_str();
                         if !body.trim().is_empty() {
                             egui::CollapsingHeader::new(RichText::new("Thinking").weak().small()).id_salt(("think", i)).show(ui, |ui| {
                                 copy_menu(ui.label(RichText::new(body).weak()), body);
@@ -2117,6 +2122,8 @@ fn select_all(ctx: &egui::Context, id: egui::Id, text: &str) {
 /// open), never shown expanded first.
 fn live_part(ui: &mut Ui, ordinal: u64, reasoning: bool, body: &str) {
     if reasoning {
+        let cleaned = crate::tidy::thinking(body);
+        let body = cleaned.as_str();
         if !body.trim().is_empty() {
             let words = body.split_whitespace().count();
             egui::CollapsingHeader::new(RichText::new(format!("Thinking…  ({words} words)")).weak().small())

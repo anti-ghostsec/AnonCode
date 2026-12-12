@@ -19,6 +19,21 @@ const SCALE = Number(process.env.BENCH_TIME_SCALE ?? 1)
 const LIMIT_MS = 12 * 60_000 * SCALE
 const SUITE = process.env.BENCH_SUITE ?? "easy"
 
+/**
+ * BENCH_SETUPS compares ways of keeping the context small instead of two versions: every setup runs this checkout's
+ * plugins, with FOCUS and the harness's clearing of old outputs set as named. With BENCH_CONTEXT the model's window is
+ * declared smaller, so long runs reach FOCUS's budget (60% of it) and the agent's own overflow compaction.
+ */
+const FOCUS_BIN = process.env.ANONCODE_BIN ?? path.resolve(import.meta.dir, "../../anoncode/target/release/anoncode")
+const SETUP_ENV: { [name: string]: Record<string, string> } = {
+  full: { ANONCODE_FOCUS: "off", ANONCODE_CONTEXT_MODE: "off" },
+  mask: { ANONCODE_FOCUS: "off", ANONCODE_CONTEXT_MODE: "mask" },
+  "focus-quick": { ANONCODE_FOCUS: "on", ANONCODE_FOCUS_DRAFT: "quick", ANONCODE_BIN: FOCUS_BIN, ANONCODE_CONTEXT_MODE: "off" },
+  "focus-full": { ANONCODE_FOCUS: "on", ANONCODE_FOCUS_DRAFT: "model", ANONCODE_BIN: FOCUS_BIN, ANONCODE_CONTEXT_MODE: "off" },
+}
+const SETUPS = (process.env.BENCH_SETUPS ?? "").split(",").map((name) => name.trim()).filter(Boolean)
+for (const name of SETUPS) if (!SETUP_ENV[name]) throw new Error(`Unknown setup ${name}: use ${Object.keys(SETUP_ENV).join(", ")}`)
+
 type Task = {
   name: string
   files: Record<string, string>
@@ -106,7 +121,9 @@ const easy: Task[] = [
   },
 ]
 
-const tasks: Task[] = SUITE === "hard" ? (HARD as Task[]) : easy
+/** BENCH_TASKS: only the tasks whose names contain one of these comma-separated words. */
+const only = (process.env.BENCH_TASKS ?? "").split(",").map((word) => word.trim().toLowerCase()).filter(Boolean)
+const tasks: Task[] = (SUITE === "hard" ? (HARD as Task[]) : easy).filter((task) => only.length === 0 || only.some((word) => task.name.toLowerCase().includes(word)))
 
 function writeFileSyncSafe(file: string, text: string) {
   require("node:fs").writeFileSync(file, text)
@@ -117,14 +134,14 @@ type Result = { task: string; arm: string; rep: number; ok: boolean; note: strin
 /** What each running job is doing, for the heartbeat. */
 const phases = new Map<string, { phase: string; since: number; requests: () => number }>()
 
-async function once(task: Task, arm: Arm, rep: number): Promise<Result> {
+async function once(task: Task, arm: Arm, rep: number, setup?: string): Promise<Result> {
   const tag = `${task.name} | ${arm} #${rep}`
   const step = (phase: string) => phases.set(tag, { phase, since: Date.now(), requests: () => llm.requests.length })
   const llm = proxy(MODEL, KEY)
   step("starting agent")
-  const a = await agent(arm, llm.url)
+  const a = await agent(arm, llm.url, setup ? SETUP_ENV[setup] : {})
   const started = Date.now()
-  const label = arm === "base" ? BASE_REF : "current"
+  const label = setup ?? (arm === "base" ? BASE_REF : "current")
   try {
     for (const [file, text] of Object.entries(task.files)) {
       await mkdir(path.dirname(path.join(a.work, file)), { recursive: true })
@@ -151,7 +168,17 @@ async function once(task: Task, arm: Arm, rep: number): Promise<Result> {
     step("checking")
     const verdict = task.check(a.work)
     const usage = llm.usage!()
-    return { task: task.name, arm: label, rep, ...verdict, requests: llm.requests.length, toolCalls, ...usage, seconds: Math.round((Date.now() - started - llm.waited!()) / 1000), waited: Math.round(llm.waited!() / 1000) }
+    // What happened to the context: FOCUS's own report, and whether the agent hit its window and summarised.
+    const focus = setup ? `${await a.call("POST", `/api/session/${id}/command`, { name: "focus", text: "" }).then(() => "", (error) => String(error))}` : ""
+    const context = setup
+      ? {
+          focusFired: /Last compression/.test(focus),
+          focus: /Last compression: [^\n]*(\\n|\n)?(Decided by [^\n"]*)?/.exec(focus)?.[0]?.replace(/\\n/g, " ").slice(0, 300),
+          overflowCompactions: transcript.filter((m) => m.type === "compaction").length,
+          byKind: llm.byKind!(),
+        }
+      : {}
+    return { task: task.name, arm: label, rep, ...verdict, ...context, requests: llm.requests.length, toolCalls, ...usage, seconds: Math.round((Date.now() - started - llm.waited!()) / 1000), waited: Math.round(llm.waited!() / 1000) }
   } catch (error) {
     return { task: task.name, arm: label, rep, ok: false, note: /ECONNREFUSED|Unable to connect/.test(`${error}`) ? "agent died (killed by its own command?)" : "bench error", requests: llm.requests.length, toolCalls: 0, input: 0, output: 0, cached: 0, seconds: 0, error: `${error}`.slice(0, 300) }
   } finally {
@@ -162,9 +189,12 @@ async function once(task: Task, arm: Arm, rep: number): Promise<Result> {
   }
 }
 
-const out = path.join(BENCH, `real-${SUITE}-${MODEL_FILE}.jsonl`)
+const out = path.join(BENCH, `real-${SUITE}-${MODEL_FILE}${SETUPS.length ? `-setups${process.env.BENCH_CONTEXT ? `-ctx${process.env.BENCH_CONTEXT}` : ""}` : ""}.jsonl`)
 const jobs: (() => Promise<Result>)[] = []
-for (let rep = 1; rep <= REPS; rep++) for (const task of tasks) for (const arm of ["base", "current"] as Arm[]) jobs.push(() => once(task, arm, rep))
+for (let rep = 1; rep <= REPS; rep++)
+  for (const task of tasks)
+    if (SETUPS.length) for (const setup of SETUPS) jobs.push(() => once(task, "current", rep, setup))
+    else for (const arm of ["base", "current"] as Arm[]) jobs.push(() => once(task, arm, rep))
 const CONCURRENCY = Number(process.env.BENCH_CONCURRENCY ?? 2)
 setInterval(() => {
   for (const [tag, p] of phases) console.error(`  ${new Date().toISOString().slice(11, 19)} ${tag}: ${p.phase} ${Math.round((Date.now() - p.since) / 1000)}s, ${p.requests()} requests`)

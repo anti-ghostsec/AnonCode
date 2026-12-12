@@ -66,7 +66,7 @@ function stream(reply: Reply) {
   return `${chunks.map((chunk) => `data: ${JSON.stringify(chunk)}\n\n`).join("")}data: [DONE]\n\n`
 }
 
-export type Model = { url: string; requests: Body[]; last: () => number; stop: () => void; bytes: () => number; usage?: () => { input: number; output: number; cached: number }; waited?: () => number }
+export type Model = { url: string; requests: Body[]; last: () => number; stop: () => void; bytes: () => number; usage?: () => { input: number; output: number; cached: number }; waited?: () => number; byKind?: () => { [kind: string]: { requests: number; input: number; output: number; maxPrompt: number } } }
 
 /**
  * Forwards to a real model on Venice and records what passes: request bytes and the token usage in each streamed
@@ -118,6 +118,8 @@ export function proxy(realModel: string, keyFile: string): Model {
   // While a reply is still coming, the agent is not quiet.
   let inflight = 0
   const usage = { input: 0, output: 0, cached: 0 }
+  /** Token use by kind of request: the agent's own steps, FOCUS's drafted plans and reviews, and the rest. */
+  const byKind: { [kind: string]: { requests: number; input: number; output: number; maxPrompt: number } } = {}
   const server = Bun.serve({
     hostname: "127.0.0.1",
     port: 0,
@@ -168,8 +170,15 @@ export function proxy(realModel: string, keyFile: string): Model {
       const text = await upstream.text()
       if (process.env.BENCH_DUMP) require("node:fs").appendFileSync(process.env.BENCH_DUMP, JSON.stringify({ request: body, status: upstream.status, response: text.slice(0, 20_000) }) + "\n")
       last = Date.now()
+      const first = JSON.stringify(body.messages?.find((m: any) => m.role === "user")?.content ?? "")
+      const kind = first.includes("You are planning the next actions for a coding task") ? "focus-plan" : first.includes("You are checking a context-compression decision") ? "focus-review" : body.tools?.length ? "agent" : "other"
+      const bucket = (byKind[kind] ??= { requests: 0, input: 0, output: 0, maxPrompt: 0 })
+      bucket.requests++
       const add = (found: any) => {
         if (!found) return
+        bucket.input += found.prompt_tokens ?? 0
+        bucket.output += found.completion_tokens ?? 0
+        bucket.maxPrompt = Math.max(bucket.maxPrompt, found.prompt_tokens ?? 0)
         usage.input += found.prompt_tokens ?? 0
         usage.output += found.completion_tokens ?? 0
         usage.cached += found.prompt_tokens_details?.cached_tokens ?? found.prompt_cache_hit_tokens ?? 0
@@ -182,7 +191,7 @@ export function proxy(realModel: string, keyFile: string): Model {
       }
       return new Response(text, { status: upstream.status, headers: { "content-type": upstream.headers.get("content-type") ?? "text/event-stream" } })
   }
-  return { url: `http://127.0.0.1:${server.port}/v1`, requests, last: () => (inflight > 0 ? Date.now() : last), stop: () => server.stop(true), bytes: () => bytes, usage: () => usage, waited: () => waited }
+  return { url: `http://127.0.0.1:${server.port}/v1`, requests, last: () => (inflight > 0 ? Date.now() : last), stop: () => server.stop(true), bytes: () => bytes, usage: () => usage, waited: () => waited, byKind: () => byKind }
 }
 
 /** Serves the policy; every request body is kept, with the bytes the agent sent. */
@@ -218,7 +227,7 @@ export async function agent(arm: Arm, llm: string, env: Record<string, string> =
   for (const dir of [work, home, path.join(home, "data"), path.join(home, "config"), path.join(home, "state"), path.join(root, "cache"), path.join(root, "tmp")]) await mkdir(dir, { recursive: true })
   const pluginRoot = arm === "base" ? await basePlugins() : path.join(REPO, "packages/anoncode-plugins")
   const names = ["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign"].filter((name) => require("node:fs").existsSync(path.join(pluginRoot, name)))
-  const modelInfo = { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: { input: 0, output: 0 }, limit: { context: 128_000, output: 8_000 }, name: "Scripted" }
+  const modelInfo = { capabilities: { tools: true, input: ["text"], output: ["text"] }, cost: { input: 0, output: 0 }, limit: { context: Number(process.env.BENCH_CONTEXT) || 128_000, output: 8_000 }, name: "Scripted" }
   const config: Record<string, unknown> = {
     plugins: names.map((name) => path.join(pluginRoot, name)),
     share: "disabled",

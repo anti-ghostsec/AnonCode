@@ -9,7 +9,12 @@ export * as Compact from "./compact"
  * a cloud model keeps more.
  */
 
-export type Mode = "local" | "cloud"
+/**
+ * "off" and "mask" are for experiments (the bench's context comparison): "off" clears nothing, "mask" is plain
+ * observation masking (Lindenbauer et al. 2025): every tool's output but the newest `keep` is replaced by a placeholder,
+ * whatever the tool and errors included.
+ */
+export type Mode = "local" | "cloud" | "off" | "mask"
 
 export const REFETCHABLE = new Set(["read", "grep", "glob", "list", "ls", "webfetch", "websearch", "codesearch"])
 
@@ -17,6 +22,8 @@ export const SETTINGS: { [mode in Mode]: { keep: number; clip: number } } = {
   // Outputs kept whole, newest first; and how long a kept output may be (0: no limit).
   local: { keep: 4, clip: 6_000 },
   cloud: { keep: 12, clip: 0 },
+  off: { keep: Number.POSITIVE_INFINITY, clip: 0 },
+  mask: { keep: Number(process.env.ANONCODE_MASK_KEEP) || 10, clip: 0 },
 }
 
 export const CLEARED = "[Output cleared from the context to save room. Run the tool again if you need it.]"
@@ -28,6 +35,8 @@ type Message = { role: string; content: string | Part[] }
 /** Clears and clips in place. Returns how many outputs were cleared and clipped. */
 export function microCompact(messages: Message[], mode: Mode) {
   const settings = SETTINGS[mode]
+  if (mode === "off") return { cleared: 0, clipped: 0 }
+  const isRefetchable = mode === "mask" ? isAnyResult : isRefetchableResult
   const results = messages.flatMap((message) =>
     typeof message.content === "string" ? [] : message.content.filter((part): part is ResultPart & Part => isRefetchable(part)),
   )
@@ -55,7 +64,11 @@ export function microCompact(messages: Message[], mode: Mode) {
   return { cleared, clipped }
 }
 
-function isRefetchable(part: Part): part is ResultPart & Part {
+function isAnyResult(part: Part): part is ResultPart & Part {
+  return part.type === "tool-result" && textOf(part.result as { type?: string; value?: unknown } | undefined) !== CLEARED
+}
+
+function isRefetchableResult(part: Part): part is ResultPart & Part {
   if (part.type !== "tool-result" || typeof part.name !== "string" || !REFETCHABLE.has(part.name)) return false
   const result = part.result as { type?: string; value?: unknown } | undefined
   return result?.type !== "error" && textOf(result) !== CLEARED
