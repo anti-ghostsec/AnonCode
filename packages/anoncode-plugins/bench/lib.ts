@@ -236,6 +236,8 @@ export async function agent(arm: Arm, llm: string, env: Record<string, string> =
     // No one is there to answer a question, so the model has to go on without asking.
     permissions: [{ action: "*", resource: "*", effect: "allow" }, { action: "question", resource: "*", effect: "deny" }],
   }
+  // BENCH_CONFIG_EXTRA: JSON merged into the agent's config (for checking a setting the supervisor writes).
+  if (process.env.BENCH_CONFIG_EXTRA) Object.assign(config, JSON.parse(process.env.BENCH_CONFIG_EXTRA))
   // The supervisor adds these two agents when the harness plugin is present.
   if (names.includes("harness")) {
     const rule = (action: string, effect: string) => ({ action, resource: "*", effect })

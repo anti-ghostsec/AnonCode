@@ -1118,6 +1118,14 @@ impl App {
                 }
             });
             ui.horizontal(|ui| {
+                ui.label("Searching the web:");
+                for (label, value) in [("Off", Access::Off), ("Ask each time", Access::Ask), ("Allowed", Access::Allow)] {
+                    ui.radio_value(&mut self.settings.web_search, value, label);
+                }
+            })
+            .response
+            .on_hover_text("Uses Exa's free web search: no key needed, but each search query is sent to Exa.");
+            ui.horizontal(|ui| {
                 ui.label("Commands and file changes:");
                 ui.radio_value(&mut self.settings.approvals, Approvals::Auto, "Just do them");
                 ui.radio_value(&mut self.settings.approvals, Approvals::Ask, "Ask me first");
@@ -2430,6 +2438,7 @@ mod selftest {
                 let (what, value) = rest.split_once(' ').unwrap_or((rest, ""));
                 match (what, value) {
                     ("webfetch", v) => app.settings.web_fetch = match v { "ask" => Access::Ask, "allow" => Access::Allow, _ => Access::Off },
+                    ("websearch", v) => app.settings.web_search = match v { "ask" => Access::Ask, "allow" => Access::Allow, _ => Access::Off },
                     ("sandbox", v) => app.settings.sandbox = v == "on",
                     ("approvals", v) => app.settings.approvals = if v == "ask" { Approvals::Ask } else { Approvals::Auto },
                     ("focus", v) => app.settings.focus = v == "on",

@@ -139,6 +139,8 @@ pub struct Settings {
     pub sandbox: bool,
     /// The agent's web-page tool.
     pub web_fetch: Access,
+    /// The agent's web search, through Exa's free search (no key needed; the query goes to Exa).
+    pub web_search: Access,
     /// Shell commands and file changes: done at once, or asked first.
     pub approvals: Approvals,
     /// FOCUS context compression.
@@ -168,6 +170,7 @@ impl Default for Settings {
             known: Vec::new(),
             sandbox: true,
             web_fetch: Access::Off,
+            web_search: Access::Off,
             approvals: Approvals::Auto,
             focus: true,
             focus_share: 60,
@@ -185,11 +188,11 @@ impl Settings {
     /// What an agent is started with: changing these takes effect when a
     /// project is opened (or reopened).
     pub fn agent_part(&self) -> AgentPart {
-        (self.sandbox, self.web_fetch, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache, self.context_mode, self.lessons)
+        (self.sandbox, self.web_fetch, self.web_search, self.approvals, self.focus, self.focus_share, self.focus_draft, self.focus_rollouts, self.tool_cache, self.context_mode, self.lessons)
     }
 }
 
-pub type AgentPart = (bool, Access, Approvals, bool, u8, FocusDraft, u8, bool, ContextMode, LessonMode);
+pub type AgentPart = (bool, Access, Access, Approvals, bool, u8, FocusDraft, u8, bool, ContextMode, LessonMode);
 
 /// How much old tool output a chat keeps (the harness plugin's micro-compaction).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -522,7 +525,16 @@ impl Manager {
         // and sharing are off, and models come only from providers the user
         // gives a key. The agent may not fetch web pages either.
         let deny = |action: &str, resource: &str| serde_json::json!({ "action": action, "resource": resource, "effect": "deny" });
-        let mut policies = vec![deny("provider.use", "opencode"), deny("integration.use", "opencode"), deny("integration.connect", "opencode"), deny("websearch.use", "*")];
+        let mut policies = vec![deny("provider.use", "opencode"), deny("integration.use", "opencode"), deny("integration.connect", "opencode")];
+        // Web search, when allowed, goes only to Exa's free search, which needs no key; every other provider stays off.
+        // Off removes the search tool entirely.
+        for provider in ["parallel", "tinyfish", "tavily", "firecrawl", "opencode"] {
+            policies.push(deny("websearch.use", provider));
+        }
+        if settings.web_search == Access::Off {
+            policies.push(deny("websearch.use", "exa"));
+            policies.push(deny("tool.use", "websearch:*"));
+        }
         // Rules for the agent's tools, the last match winning. Off is a
         // policy, which nothing can override; ask and allow are rules.
         let rule = |action: &str, effect: &str| serde_json::json!({ "action": action, "resource": "*", "effect": effect });
@@ -531,6 +543,11 @@ impl Manager {
             Access::Off => policies.push(deny("tool.use", "webfetch:*")),
             Access::Ask => permissions.push(rule("webfetch", "ask")),
             Access::Allow => permissions.push(rule("webfetch", "allow")),
+        }
+        match settings.web_search {
+            Access::Off => {}
+            Access::Ask => permissions.push(rule("websearch", "ask")),
+            Access::Allow => permissions.push(rule("websearch", "allow")),
         }
         if settings.approvals == Approvals::Ask {
             for tool in ["shell", "edit", "write", "patch"] {
@@ -542,6 +559,8 @@ impl Manager {
             "share": "disabled",
             "policies": policies,
             "permissions": permissions,
+            // Exa is chosen up front, so the agent never stops to ask which search provider to use.
+            "websearch": if settings.web_search == Access::Off { serde_json::json!(false) } else { serde_json::json!({ "provider": "exa" }) },
             "agents": agents(),
         });
         // For testing the reviewer loop: caps the agent's steps per turn, so
