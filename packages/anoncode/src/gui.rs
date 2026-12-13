@@ -231,6 +231,8 @@ fn clip(s: &str, n: usize) -> String {
 /// Watches one unlocked project's agent server and reports what changed.
 fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: egui::Context) {
     let mut last = BTreeMap::<&str, String>::new();
+    // The chat whose messages were last sent to the window.
+    let mut shown = String::new();
     let mut round = 0u32;
     let mut providers_known = false;
     // The chat on screen: its id and its messages by id (ids sort by time).
@@ -280,19 +282,20 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
             // The whole chat once, then only its newest page, merged in.
             match client.messages(&session, loaded.1.is_empty()) {
                 Ok(page) => {
+                    // Only the messages just fetched are compared with what is held: comparing a whole long chat
+                    // every few seconds made the window too slow to show it.
+                    let mut dirty = shown != session;
                     for mut m in page {
-                        // An attachment's bytes are not drawn; keep only its name and kind.
-                        for file in m["files"].as_array_mut().into_iter().flatten() {
-                            if let Some(o) = file.as_object_mut() {
-                                o.remove("data");
-                            }
+                        slim(&mut m);
+                        let key = text(&m, "id");
+                        if loaded.1.get(&key) != Some(&m) {
+                            dirty = true;
+                            loaded.1.insert(key, m);
                         }
-                        loaded.1.insert(text(&m, "id"), m);
                     }
-                    let list: Vec<Value> = loaded.1.values().cloned().collect();
-                    let mut keyed = vec![Value::String(session.clone())];
-                    keyed.extend(list.iter().cloned());
-                    if changed("messages", &keyed) {
+                    if dirty {
+                        shown = session.clone();
+                        let list: Vec<Value> = loaded.1.values().cloned().collect();
                         send(Msg::Messages { id: id.clone(), session: session.clone(), list });
                     }
                 }
@@ -322,6 +325,41 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
             slept += 30;
         }
     }
+}
+
+/// The most of one text kept from a message: far more than is drawn (6000), and enough to copy.
+const KEEP_CHARS: usize = 20_000;
+
+/// What the window keeps of a message: an attachment's name and kind but not its bytes, and long tool output and
+/// arguments cut down, so a long chat stays light to hold and to draw.
+fn slim(m: &mut Value) {
+    for file in m["files"].as_array_mut().into_iter().flatten() {
+        if let Some(o) = file.as_object_mut() {
+            o.remove("data");
+        }
+    }
+    fn cut(value: &mut Value) {
+        match value {
+            Value::String(text) if text.len() > KEEP_CHARS => {
+                let mut end = KEEP_CHARS;
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let rest = text.len() - end;
+                text.truncate(end);
+                text.push_str(&format!("\n… ({rest} more bytes not kept by the window)"));
+            }
+            Value::Array(items) => items.iter_mut().for_each(cut),
+            Value::Object(map) => map.values_mut().for_each(cut),
+            _ => {}
+        }
+    }
+    for part in m["content"].as_array_mut().into_iter().flatten() {
+        if part["type"] == "tool" {
+            cut(&mut part["state"]);
+        }
+    }
+    cut(&mut m["output"]);
 }
 
 /// Follows one project's server events: streams the text of replies as it
@@ -2801,5 +2839,26 @@ mod selftest {
             app.script.at += 1;
             app.script.started = false;
         }
+    }
+}
+
+#[cfg(test)]
+mod slim_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn long_tool_output_is_cut_and_short_text_kept() {
+        let big = "é".repeat(30_000);
+        let mut m = json!({ "id": "m1", "type": "assistant", "content": [
+            { "type": "text", "text": big.clone() },
+            { "type": "tool", "name": "read", "state": { "status": "completed", "input": { "path": "a" }, "content": [{ "type": "text", "text": big.clone() }] } },
+        ], "files": [{ "name": "x.png", "data": "AAAA" }] });
+        slim(&mut m);
+        let out = m["content"][1]["state"]["content"][0]["text"].as_str().unwrap();
+        assert!(out.len() < KEEP_CHARS + 100 && out.contains("more bytes not kept"));
+        assert_eq!(m["content"][0]["text"].as_str().unwrap().len(), big.len(), "the reply's own text is kept whole");
+        assert_eq!(m["content"][1]["state"]["input"]["path"], "a");
+        assert!(m["files"][0].get("data").is_none());
     }
 }
