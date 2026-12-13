@@ -107,7 +107,7 @@ plugin's tests with `packages/anoncode-plugins/test.sh`.
 
 ## Phase 4: subagents working side by side (`core` subagent tool, `harness`, `campaign`)
 
-- [x] **29. Separate checkouts.** Claude Code's worktree isolation: the `subagent` tool takes
+- [x] **29. Separate checkouts.** Worktree isolation, as other coding agents have it: the `subagent` tool takes
   `isolation: "worktree"`. The subagent gets a git worktree that starts as the parent's folder
   is now (uncommitted edits and new files copied in, recorded as a tree object, never a commit)
   and works there. `subagent_merge` brings its changes in, all or nothing, then removes the
