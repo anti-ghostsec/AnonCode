@@ -20,6 +20,9 @@ pub struct Client {
 
 pub type ApiResult<T> = std::result::Result<T, String>;
 
+/// The most read from one response.
+const MAX_RESPONSE: u64 = 512 * 1024 * 1024;
+
 fn percent(s: &str) -> String {
     s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-._~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
@@ -56,8 +59,13 @@ impl Client {
         };
         match response {
             Ok(r) => {
-                let text = r.into_string().map_err(|e| e.to_string())?;
-                Ok(if text.is_empty() { Value::Null } else { serde_json::from_str(&text).unwrap_or(Value::String(text)) })
+                // Not into_string: it refuses anything over 10 MB, and a long chat's page of messages can be bigger.
+                let mut bytes = Vec::new();
+                std::io::Read::read_to_end(&mut std::io::Read::take(r.into_reader(), MAX_RESPONSE), &mut bytes).map_err(|e| e.to_string())?;
+                if bytes.is_empty() {
+                    return Ok(Value::Null);
+                }
+                Ok(serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned())))
             }
             Err(ureq::Error::Status(_, r)) => {
                 let text = r.into_string().unwrap_or_default();
@@ -97,12 +105,14 @@ impl Client {
 
     /// A chat's messages, oldest first. The server hands them out newest
     /// first, 200 at a time: `all` follows the pages back to the start,
-    /// otherwise only the newest page is fetched.
+    /// otherwise only the newest 30 are fetched.
     pub fn messages(&self, id: &str, all: bool) -> ApiResult<Vec<Value>> {
         let mut list = Vec::new();
         let mut cursor = String::new();
         for _ in 0..50 {
-            let page = self.call("GET", &format!("/api/session/{id}/message?limit=200{cursor}"), None)?;
+            // After the first load only the newest messages are needed, so the regular check stays small.
+            let limit = if all { 200 } else { 30 };
+            let page = self.call("GET", &format!("/api/session/{id}/message?limit={limit}{cursor}"), None)?;
             list.extend(page["data"].as_array().cloned().unwrap_or_default());
             match page["cursor"]["next"].as_str() {
                 Some(next) if all && !next.is_empty() => cursor = format!("&cursor={}", percent(next)),
@@ -207,5 +217,41 @@ impl Client {
     /// `decision` is `once`, `always` or `reject`.
     pub fn reply_permission(&self, session: &str, request: &str, decision: &str) -> ApiResult<()> {
         self.call("POST", &format!("/api/session/{session}/permission/{request}/reply"), Some(json!({ "decision": decision }))).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// A long chat's page of messages can be over 10 MB, which `into_string` refused: the chat then never updated.
+    #[test]
+    fn reads_a_page_over_ten_megabytes() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let big = "x".repeat(12 * 1024 * 1024);
+        let body = json!({ "data": [{ "id": "msg_1", "type": "assistant", "text": big }], "cursor": {} }).to_string();
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                line.clear();
+            }
+            let mut stream = stream;
+            write!(stream, "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let client = Client {
+            base: format!("http://127.0.0.1:{port}"),
+            auth: String::new(),
+            directory: "/work".into(),
+            host_dir: "/work".into(),
+            agent: ureq::AgentBuilder::new().timeout(Duration::from_secs(30)).build(),
+        };
+        let list = client.messages("ses_1", false).expect("a page over 10 MB is read");
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["text"].as_str().map(str::len), Some(12 * 1024 * 1024));
+        server.join().unwrap();
     }
 }
