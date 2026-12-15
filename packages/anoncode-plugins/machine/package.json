@@ -1,0 +1,10 @@
+{
+  "name": "anoncode-machine",
+  "version": "0.1.0",
+  "description": "Tells the agent the free space, memory, cores and VPN state of this machine with every request, and asks before going online with a VPN down",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./server.ts"
+  }
+}

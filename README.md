@@ -21,6 +21,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - The harness keeps a record of what tools really did, stops repeated failures, and makes the loop prove "done" before it stops
 - Your own instructions for every chat (Settings) and for one chat (`/prompt`), starting from AnonCode's default rules
 - A writing plugin keeps replies free of chatbot filler, and uses a full rewrite guide when you ask for text to sound human
+- Every request tells the agent the free space, memory, cores and VPN state of the machine, so it can see a download won't fit before starting it; with a VPN down that was up, it asks before going online
 - **Plugins** lists every plugin with an on/off switch, and imports, exports, creates and removes your own
 
 A lost passphrase can't be recovered. [docs/DETAILS.md](docs/DETAILS.md) explains what is sealed, how FOCUS and the harness work and what isn't protected.

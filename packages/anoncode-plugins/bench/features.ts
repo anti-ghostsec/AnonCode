@@ -39,6 +39,16 @@ const sessionIDIn = (text: string) => /sessionID: ([\w-]+)/.exec(text)?.[1] ?? /
 
 const cases: Case[] = [
   {
+    name: "machine note in the system prompt",
+    start: prompt("How much room is there for a big download?"),
+    worker: (body) => (calls(body).length ? { text: "Done." } : { tool: "shell", input: { command: "df -h /tmp", description: "free space" } }),
+    check: (_work, _transcript, requests) => {
+      const system = requests.filter((body) => !all(body).includes("You name conversations")).map((body) => body.messages.filter((m) => m.role === "system").map((m) => textOf(m.content)).join("\n"))
+      const ok = system.length > 0 && system.every((text) => text.includes("This machine right now") && text.includes("temp folder") && text.includes("cores:"))
+      return { ok, outcome: ok ? `note in all ${system.length} requests` : "note missing" }
+    },
+  },
+  {
     name: "subagent in its own checkout, then merged",
     start: prompt("Have a subagent write b.txt."),
     worker: (body) => {

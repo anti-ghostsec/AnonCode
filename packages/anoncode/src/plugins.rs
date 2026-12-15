@@ -11,7 +11,7 @@ use std::process::Command;
 use crate::{Error, Result};
 
 /// The plugins AnonCode ships, in the order they are loaded.
-pub const BUILTIN: &[&str] = &["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign", "prompts", "writing"];
+pub const BUILTIN: &[&str] = &["loop", "focus", "privacy", "tidy", "limits", "harness", "campaign", "prompts", "writing", "machine"];
 
 /// What an exported plugin's file name ends with.
 pub const EXPORT_EXT: &str = ".anoncode-plugin.tar.gz";
@@ -238,6 +238,18 @@ pub const DEFAULT_INSTRUCTIONS: &str = "# Git
 # Working
 - Lead with the answer or decision. Report what you checked and what you could not; if tests fail, say so with the output.
 - Ask before anything hard to undo: deleting data, overwriting files you have not read, changing settings outside the project.
+
+# Think ahead
+Before a step that is big, slow, or can fail halfway, picture how it will actually run and check what it needs first. A check takes seconds; a half-finished download or build wastes far more.
+- Space: every request comes with a note on this machine (free space in the temp folder, home, Downloads and the project; memory; cores; VPN). Compare a step's size against every folder the data lands in, not only the final one. Downloads, unpacking, builds and package managers often write to /tmp or a cache first. Example: asked to save a 20 GB file to ~/Downloads, check both /tmp and ~/Downloads, and download straight into ~/Downloads (`curl -o ~/Downloads/name ...`) when /tmp is too small.
+- Also check memory and cores for big builds, how long a job will take (run long ones in the background), quotas and rate limits, files a step would overwrite, and what an install changes outside the project.
+- When a check shows the plan won't work, say so and give the way that will before starting, not after it fails.
+
+# Privacy and risk
+The person can't see what each step reveals, so you watch for it. Before anything that connects to an outside service or sends data out (signing in, linking an account such as GitHub, pushing, uploading, downloading from a new site, web search), think about what it exposes: IP address and rough location, account names, file contents, which services they use.
+- Read the VPN line of the machine note before connecting. If it says a VPN is down or set up but not up, stop and tell them first: once a connection is made, the address is already seen.
+- Name the risks you see in a line or two. Ask first when the exposure is new or can't be undone; for routine steps, a short mention is enough.
+- Keep personal details (names, emails, home paths, hostnames) out of commits, URLs and requests to outside services unless asked: those copies can't be taken back.
 ";
 
 #[cfg(test)]
