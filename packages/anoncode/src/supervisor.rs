@@ -560,7 +560,14 @@ impl Manager {
             })
             .collect();
         // The instructions for every chat, read by the prompts plugin.
-        fs::write(paths.home.join("instructions.md"), settings.instructions_text())?;
+        // With the web tools off, the agent is told so: otherwise it can't
+        // tell a tool that is turned off from one it forgot to use.
+        let mut instructions = settings.instructions_text().to_string();
+        let off: Vec<&str> = [(settings.web_search, "web search"), (settings.web_fetch, "fetching web pages")].into_iter().filter(|(a, _)| *a == Access::Off).map(|(_, n)| n).collect();
+        if !off.is_empty() {
+            instructions.push_str(&format!("\n\nTurned off in AnonCode's Settings: {}. When a task needs one of these, say it is off and that the person can turn it on under Settings; don't count it as something you forgot.\n", off.join(" and ")));
+        }
+        fs::write(paths.home.join("instructions.md"), instructions)?;
         // Nothing goes to opencode's servers: its hosted models, web search
         // and sharing are off, and models come only from providers the user
         // gives a key. The agent may not fetch web pages either.

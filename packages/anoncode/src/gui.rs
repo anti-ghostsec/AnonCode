@@ -2029,14 +2029,14 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
         }
         "synthetic" | "system" | "skill" => {
             let label = m["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(if m["type"] == "system" { "System note" } else { "Automatic message" });
-            egui::CollapsingHeader::new(RichText::new(label).weak().small()).id_salt("note").show(ui, |ui| {
+            egui::CollapsingHeader::new(fit(ui, RichText::new(label).weak().small())).id_salt("note").show(ui, |ui| {
                 let body = m["text"].as_str().unwrap_or("");
                 copy_menu(ui.label(RichText::new(body).weak()), body);
             });
         }
         "shell" => {
             let command = m["command"].as_str().unwrap_or("");
-            egui::CollapsingHeader::new(RichText::new(format!("$ {}", clip(command, 90))).monospace().small()).id_salt("shell").show(ui, |ui| {
+            egui::CollapsingHeader::new(fit(ui, RichText::new(format!("$ {}", clip(command, 90))).monospace().small())).id_salt("shell").show(ui, |ui| {
                 code_box(ui, command, command, true);
                 let output = m["output"]["output"].as_str().unwrap_or("");
                 if !output.is_empty() {
@@ -2358,7 +2358,7 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
     };
     let title = format!("{} {}  ({mark})", text(part, "name"), clip(hint, 80));
     let color = if status == "error" { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
-    egui::CollapsingHeader::new(RichText::new(title).monospace().small().color(color)).id_salt(("tool", index)).show(ui, |ui| {
+    egui::CollapsingHeader::new(fit(ui, RichText::new(title).monospace().small().color(color))).id_salt(("tool", index)).show(ui, |ui| {
         // A command is shown (and copied) as itself, not as JSON with its
         // quotes and line breaks escaped; the other arguments under it.
         let mut rest = input.clone();
@@ -2380,6 +2380,16 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
+}
+
+/// A collapsing header's title cut to one line of the room there is, with
+/// "…" at the end. egui never wraps a header, so a long one (a tool's
+/// query, say) widened the whole chat and the text under it ran off the
+/// window's edge.
+fn fit(ui: &Ui, text: RichText) -> egui::WidgetText {
+    let room = ui.available_width() - ui.spacing().indent - 2.0 * ui.spacing().button_padding.x;
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Truncate), room.max(40.0), egui::TextStyle::Button);
+    egui::WidgetText::Galley(galley)
 }
 
 /// A Copy button for `text`; it says "Copied" for a moment after a click.
@@ -2860,5 +2870,38 @@ mod slim_tests {
         assert_eq!(m["content"][0]["text"].as_str().unwrap().len(), big.len(), "the reply's own text is kept whole");
         assert_eq!(m["content"][1]["state"]["input"]["path"], "a");
         assert!(m["files"][0].get("data").is_none());
+    }
+}
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    /// Draws a chat entry in a 320-wide window and gives the right edge of
+    /// a line of text drawn under it.
+    fn text_edge_after(draw: impl Fn(&mut Ui)) -> f32 {
+        let ctx = egui::Context::default();
+        let mut edge = 0.0;
+        for _ in 0..3 {
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    draw(ui);
+                    let body = "- **A plain web search.** I searched the platforms (Archive, YouTube, Dailymotion) but never ran `Bass X Machina` as a web search";
+                    edge = ui.add(egui::Label::new(inline(ui, body)).wrap()).rect.right();
+                });
+            });
+            out.textures_delta.clear();
+        }
+        edge
+    }
+
+    #[test]
+    fn a_long_tool_title_does_not_push_text_off_the_window() {
+        let part = serde_json::json!({"name": "websearch", "state": {"status": "completed", "input": {"query": "Bass X Machina anime OVA 1990s full episode archive dailymotion youtube fan subtitles download"}}});
+        let shell = serde_json::json!({"type": "shell", "command": "find / -name '*.mkv' -newer /tmp/stamp -size +100M -print 2>/dev/null | sort | head -n 50"});
+        assert!(text_edge_after(|ui| tool(ui, 0, &part)) <= 320.0);
+        assert!(text_edge_after(|ui| message(ui, &shell, &BTreeMap::new())) <= 320.0);
     }
 }
