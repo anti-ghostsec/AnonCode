@@ -37,7 +37,30 @@ type Case = { name: string; start: (call: any, id: string) => Promise<void>; wor
 const prompt = (text: string) => async (call: any, id: string) => void (await call("POST", `/api/session/${id}/prompt`, { text }))
 const sessionIDIn = (text: string) => /sessionID: ([\w-]+)/.exec(text)?.[1] ?? /sessionID="([\w-]+)"/.exec(text)?.[1]
 
+let sentNowAt: number | undefined
+let readAt: number | undefined
 const cases: Case[] = [
+  {
+    name: "send now stops a long step and reads the new message",
+    start: async (call, id) => {
+      await call("POST", `/api/session/${id}/prompt`, { text: "Count slowly." })
+      await Bun.sleep(4_000)
+      await call("POST", `/api/session/${id}/prompt`, { text: "STOP, do something else" })
+      sentNowAt = Date.now()
+      await call("POST", `/api/session/${id}/interrupt?resume=true`)
+    },
+    worker: (body) => {
+      if (users(body).some((text) => text.includes("STOP, do something else"))) {
+        readAt ??= Date.now()
+        return { text: "Switching." }
+      }
+      return calls(body).length ? { text: "Counted." } : { tool: "shell", input: { command: "sleep 90", description: "count", timeout: 120_000 } }
+    },
+    check: () => {
+      const ok = readAt !== undefined && sentNowAt !== undefined && readAt - sentNowAt < 15_000
+      return { ok, outcome: readAt && sentNowAt ? `read ${((readAt - sentNowAt) / 1000).toFixed(1)} s after Send now` : "never read" }
+    },
+  },
   {
     name: "machine note in the system prompt",
     start: prompt("How much room is there for a big download?"),

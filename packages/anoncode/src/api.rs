@@ -163,6 +163,12 @@ impl Client {
         self.call("POST", &format!("/api/session/{id}/interrupt"), None).map(|_| ())
     }
 
+    /// Stops what the agent is doing and has it take in the messages
+    /// waiting for it at once, instead of after its current step.
+    pub fn interrupt_and_read(&self, id: &str) -> ApiResult<()> {
+        self.call("POST", &format!("/api/session/{id}/interrupt?resume=true"), None).map(|_| ())
+    }
+
     pub fn set_model(&self, id: &str, provider: &str, model: &str) -> ApiResult<()> {
         self.call("POST", &format!("/api/session/{id}/model"), Some(json!({ "model": { "providerID": provider, "id": model } }))).map(|_| ())
     }

@@ -1557,6 +1557,7 @@ impl App {
                 let window_height = ui.available_height();
                 let scroll = ScrollArea::vertical().id_salt("timeline").auto_shrink(false).max_height((window_height - tab.below).max(80.0)).stick_to_bottom(true);
                 let to_bottom = std::mem::take(&mut tab.to_bottom);
+                let mut now_waiting = false;
                 scroll.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if tab.messages.is_empty() {
@@ -1572,11 +1573,17 @@ impl App {
                             live_part(ui, *ordinal, *reasoning, body);
                         }
                     }
-                    for text in &tab.waiting {
+                    for (n, text) in tab.waiting.iter().enumerate() {
                         let weak = ui.visuals().weak_text_color();
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.set_width(ui.available_width());
-                            ui.label(RichText::new("You · waiting: the agent reads it at its next step").small().strong().color(weak));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("You · waiting: the agent reads it at its next step").small().strong().color(weak));
+                                // One button for all of them: stopping takes in every waiting message.
+                                if n + 1 == tab.waiting.len() && ui.small_button("Send now").on_hover_text("Stop what the agent is doing and have it read this now").clicked() {
+                                    now_waiting = true;
+                                }
+                            });
                             prose(ui, text);
                         });
                     }
@@ -1585,6 +1592,10 @@ impl App {
                     }
                 });
 
+                if now_waiting {
+                    let (client, session) = (tab.client.clone(), tab.session());
+                    request(&tx, &ctx, &id, move || client.interrupt_and_read(&session));
+                }
                 let below_top = ui.cursor().top();
                 // Waiting for a yes or no. This chat's question first, then
                 // any other: a helper agent the chat started asks from a
@@ -1680,7 +1691,9 @@ impl App {
                             })
                             .inner;
                         edit_menu(&edit, &mut tab.composer, false);
-                        let mut send = ui.memory(|m| m.has_focus(edit.id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+                        let enter = ui.memory(|m| m.has_focus(edit.id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
+                        let mut send = enter;
+                        let mut now = enter && working && ui.input(|i| i.modifiers.command);
                         ui.horizontal(|ui| {
                             if round_button(ui, Icon::Plus, true).on_hover_text("Attach files. You can also drop files on the window.").clicked() {
                                 pick(&tx, &ctx, &id, "Attach files", false);
@@ -1692,13 +1705,17 @@ impl App {
                                         request(&tx, &ctx, &id, move || client.interrupt(&session));
                                     }
                                 } else {
-                                    send |= round_button(ui, Icon::Send, ready).on_hover_text(if working { "Send (the agent reads it at its next step)" } else { "Send (Enter)" }).clicked();
+                                    send |= round_button(ui, Icon::Send, ready).on_hover_text(if working { "Send (Enter): the agent reads it after its current step" } else { "Send (Enter)" }).clicked();
+                                    if working && ui.button("Send now").on_hover_text("Ctrl+Enter: stop what the agent is doing and have it read this at once").clicked() {
+                                        now = true;
+                                    }
                                 }
                             });
                         });
-                        send
+                        (send || now, now)
                     })
                     .inner;
+                let (sent, now) = sent;
                 let below = ui.cursor().top() - below_top;
                 if (below - tab.below).abs() > 0.5 {
                     tab.below = below;
@@ -1729,9 +1746,14 @@ impl App {
                                 session
                             };
                             match command {
-                                Some((name, args)) => client.command(&session, &name, &args),
-                                None => client.prompt(&session, &message, &files),
+                                Some((name, args)) => client.command(&session, &name, &args)?,
+                                None => client.prompt(&session, &message, &files)?,
                             }
+                            // Sent first, so the agent finds it waiting when it is stopped.
+                            if now {
+                                client.interrupt_and_read(&session)?;
+                            }
+                            Ok(())
                         });
                     }
                 }
