@@ -66,8 +66,8 @@ enum Msg {
 struct Controlled {
     by: String,
     title: String,
-    /// The control endpoint's port.
-    port: Option<u16>,
+    /// The control socket, while it is there.
+    socket: Option<PathBuf>,
     /// The discovery file; None without `$XDG_RUNTIME_DIR`.
     path: Option<PathBuf>,
     /// The controller has quit: no more control, no discovery file.
@@ -81,7 +81,7 @@ impl Controlled {
             return;
         }
         let list: Vec<crate::control::Entry> = projects.iter().filter_map(entry).collect();
-        if let Err(e) = crate::control::publish(path, &crate::control::discovery(&self.by, &self.title, self.port, &list)) {
+        if let Err(e) = crate::control::publish(path, &crate::control::discovery(&self.by, &self.title, self.socket.as_deref(), &list)) {
             eprintln!("anoncode: could not write {}: {e}", path.display());
         }
     }
@@ -595,13 +595,21 @@ impl App {
             login_pass = c.passphrase.to_string();
             let lost = Arc::new(AtomicBool::new(false));
             let (m, t, x, l) = (manager.clone(), tx.clone(), cc.egui_ctx.clone(), lost.clone());
-            let port = crate::control::serve(c.token.clone(), move |r| control_request(&m, &t, &x, &l, r)).map_err(|e| eprintln!("anoncode: no control endpoint: {e}")).ok();
+            let path = crate::control::discovery_path();
+            // No $XDG_RUNTIME_DIR: no private folder for the socket, so no control.
+            let socket = path.as_deref().map(crate::control::socket_path).filter(|socket| match crate::control::serve(socket, c.token.clone(), move |r| control_request(&m, &t, &x, &l, r)) {
+                Ok(()) => true,
+                Err(e) => {
+                    eprintln!("anoncode: no control socket: {e}");
+                    false
+                }
+            });
             let (t, x) = (tx.clone(), cc.egui_ctx.clone());
             crate::control::watch_stdin(move || {
                 let _ = t.send(Msg::ControlLost);
                 x.request_repaint();
             });
-            Controlled { title: c.title(), by: c.by.clone(), port, path: crate::control::discovery_path(), lost }
+            Controlled { title: c.title(), by: c.by.clone(), socket, path, lost }
         });
         let press_login = controlled.is_some();
         App {
@@ -841,7 +849,7 @@ impl App {
                 Msg::ControlLost => {
                     if let Some(c) = &self.controlled {
                         c.lost.store(true, Ordering::SeqCst);
-                        if let Some(path) = &c.path {
+                        for path in c.path.iter().chain(c.socket.iter()) {
                             crate::control::unpublish(path);
                         }
                     }
@@ -2709,8 +2717,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(path) = self.controlled.as_ref().and_then(|c| c.path.as_ref()) {
-            crate::control::unpublish(path);
+        if let Some(c) = &self.controlled {
+            for path in c.path.iter().chain(c.socket.iter()) {
+                crate::control::unpublish(path);
+            }
         }
         for tab in self.tabs.values() {
             tab.shared.stop.store(true, Ordering::SeqCst);
@@ -2723,6 +2733,10 @@ impl eframe::App for App {
 /// then sealed and locked.
 pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> {
     let title = control.as_ref().map(|c| c.title()).unwrap_or_else(|| "AnonCode".into());
+    // A controlled window is told apart by its WM_CLASS ("anoncode-sprig"),
+    // which other programs can read where they can't read titles. egui puts
+    // the app id in the class and leaves the instance empty.
+    let app_id = control.as_ref().map(|c| c.app_id()).unwrap_or_else(|| "anoncode".into());
     let manager = Manager::new(cfg)?;
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
@@ -2731,7 +2745,7 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([640.0, 420.0]).with_title(title).with_app_id("anoncode"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([640.0, 420.0]).with_title(title).with_app_id(app_id),
         ..Default::default()
     };
     eframe::run_native("AnonCode", options, Box::new(move |cc| Ok(Box::new(App::new(cc, manager, control))))).map_err(|e| crate::Error::Other(format!("could not open the window: {e}")))

@@ -13,7 +13,9 @@
 //! Neither goes in the environment or the command line, where other
 //! programs could read it. The token is the basic-auth password (user
 //! `opencode`) of every agent server the window starts, and the bearer token
-//! of its control endpoint. When the controller exits, its end of stdin
+//! of its control endpoint: HTTP on a unix socket beside the discovery file,
+//! so the folder's permissions guard it as well as the token. Nothing of the
+//! control traffic is logged. When the controller exits, its end of stdin
 //! closes: the window says so, stops answering control requests and takes
 //! its discovery file away; the window itself stays open for the user.
 //!
@@ -23,7 +25,7 @@
 //! whenever projects open or close.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -66,6 +68,14 @@ impl Control {
     pub fn title(&self) -> String {
         format!("AnonCode — controlled by {}", self.by)
     }
+
+    /// The window's app id, its WM_CLASS class on X11: "anoncode-" and the
+    /// controller's name, so the desktop (and the controller) can tell the
+    /// window apart without reading its title.
+    pub fn app_id(&self) -> String {
+        let name: String = self.by.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
+        format!("anoncode-{name}")
+    }
 }
 
 /// Waits until the controller's end of stdin closes, then calls `gone`.
@@ -84,6 +94,18 @@ pub fn discovery_path() -> Option<PathBuf> {
     Some(run.join("app-control").join(format!("anoncode-{}.json", std::process::id())))
 }
 
+/// The control socket, beside the discovery file.
+pub fn socket_path(discovery: &std::path::Path) -> PathBuf {
+    discovery.with_extension("sock")
+}
+
+/// The app-control folder, made private.
+fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+}
+
 /// One open project, as the controller sees it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
@@ -100,23 +122,21 @@ impl Entry {
 }
 
 /// The discovery file's contents.
-pub fn discovery(by: &str, title: &str, control: Option<u16>, projects: &[Entry]) -> Value {
+pub fn discovery(by: &str, title: &str, control: Option<&std::path::Path>, projects: &[Entry]) -> Value {
     json!({
         "app": "anoncode",
         "pid": std::process::id(),
         "controlledBy": by,
         "window": title,
-        "control": control.map(|port| format!("http://127.0.0.1:{port}")),
+        "control": control.map(|path| format!("unix:{}", path.display())),
         "projects": projects.iter().map(Entry::json).collect::<Vec<_>>(),
     })
 }
 
 /// Writes the file whole: to a temporary name, then renamed over it.
 pub fn publish(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-    let dir = path.parent().unwrap_or(std::path::Path::new("."));
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    use std::os::unix::fs::OpenOptionsExt;
+    private_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
     let tmp = path.with_extension("json.tmp");
     let mut file = std::fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&tmp)?;
     file.write_all(serde_json::to_string_pretty(value).unwrap_or_default().as_bytes())?;
@@ -138,21 +158,25 @@ pub struct Request {
 /// An answer: HTTP status and JSON body.
 pub type Answer = (u16, Value);
 
-/// Listens on a loopback port for the controller's requests. Each request
-/// with the right bearer token is passed to `handle`; the rest get 401.
-/// `handle` runs on the listener's thread, one request at a time.
-pub fn serve(token: Zeroizing<String>, handle: impl Fn(Request) -> Answer + Send + 'static) -> std::io::Result<u16> {
-    let listener = TcpListener::bind(("127.0.0.1", 0))?;
-    let port = listener.local_addr()?.port();
+/// Listens on a unix socket (0600, in the private app-control folder) for
+/// the controller's requests. Each request with the right bearer token is
+/// passed to `handle`; the rest get 401. `handle` runs on the listener's
+/// thread, one request at a time.
+pub fn serve(path: &std::path::Path, token: Zeroizing<String>, handle: impl Fn(Request) -> Answer + Send + 'static) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    private_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
             let _ = answer(stream, &token, &handle);
         }
     });
-    Ok(port)
+    Ok(())
 }
 
-fn answer(mut stream: TcpStream, token: &str, handle: &impl Fn(Request) -> Answer) -> std::io::Result<()> {
+fn answer(mut stream: UnixStream, token: &str, handle: &impl Fn(Request) -> Answer) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
@@ -208,8 +232,8 @@ fn bearer_matches(header: &str, token: &str) -> bool {
 mod tests {
     use super::*;
 
-    fn call(port: u16, auth: &str, body: &str) -> (u16, Value) {
-        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    fn call(path: &std::path::Path, auth: &str, body: &str) -> (u16, Value) {
+        let mut s = UnixStream::connect(path).unwrap();
         write!(s, "POST /open HTTP/1.1\r\nhost: x\r\nauthorization: {auth}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
@@ -219,11 +243,16 @@ mod tests {
 
     #[test]
     fn only_the_token_gets_in_and_the_request_reaches_the_handler() {
-        let port = serve(Zeroizing::new("t".repeat(32)), |r| (200, json!({ "path": r.path, "project": r.body["project"] }))).unwrap();
-        assert_eq!(call(port, "Bearer wrong", "{}").0, 401);
-        assert_eq!(call(port, "", "{}").0, 401);
-        let (status, body) = call(port, &format!("Bearer {}", "t".repeat(32)), r#"{"project":"notes"}"#);
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("anoncode-socket-{}", std::process::id()));
+        let path = dir.join("app-control").join("anoncode-1.sock");
+        serve(&path, Zeroizing::new("t".repeat(32)), |r| (200, json!({ "path": r.path, "project": r.body["project"] }))).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(call(&path, "Bearer wrong", "{}").0, 401);
+        assert_eq!(call(&path, "", "{}").0, 401);
+        let (status, body) = call(&path, &format!("Bearer {}", "t".repeat(32)), r#"{"project":"notes"}"#);
         assert_eq!((status, body), (200, json!({ "path": "/open", "project": "notes" })));
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -232,9 +261,9 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("anoncode-control-{}", std::process::id()));
         let path = dir.join("app-control").join("anoncode-1.json");
         let entry = Entry { id: "p1".into(), name: "notes".into(), url: "http://127.0.0.1:5".into(), directory: "/work".into() };
-        publish(&path, &discovery("Sprig", "AnonCode — controlled by Sprig", Some(7), &[entry])).unwrap();
+        publish(&path, &discovery("Sprig", "AnonCode — controlled by Sprig", Some(std::path::Path::new("/run/x.sock")), &[entry])).unwrap();
         let read: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        assert_eq!(read["control"], "http://127.0.0.1:7");
+        assert_eq!(read["control"], "unix:/run/x.sock");
         assert_eq!(read["projects"][0]["directory"], "/work");
         assert!(!read.to_string().contains("password"));
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);

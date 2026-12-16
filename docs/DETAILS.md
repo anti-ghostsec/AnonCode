@@ -126,10 +126,10 @@ A plugin runs inside the agent with the agent's access, so import only plugins y
 
 - **Starting it:** the program writes two lines to the window's stdin: the folder's passphrase (set on first run), then a control token for this launch. Neither goes in the environment or on the command line, where other programs could read it.
 - **The agent servers:** every project's agent server in that window takes the token as its password (user `opencode`). Phones paired with `anoncode pair` keep their own tokens.
-- **Finding it:** once unlocked, the window writes `$XDG_RUNTIME_DIR/app-control/anoncode-<pid>.json` (private to you, no secrets inside). It lists the control address and, for each open project, its id, name, agent server address and folder.
-- **Control:** `POST /open {"project": NAME}` opens a project, and `"create": true` also makes it. The answer gives the project's server address and folder. An unknown name without `create` is refused, so a misheard name makes nothing. `GET /projects` lists the open ones. Both need the token as a bearer token.
+- **Finding it:** once unlocked, the window writes `$XDG_RUNTIME_DIR/app-control/anoncode-<pid>.json` (private to you, no secrets inside). It lists the control socket (`unix:` and a path in that same private folder) and, for each open project, its id, name, agent server address and folder. The window's class (WM_CLASS) is `anoncode-` plus the program's name, so the program can find its window without reading titles.
+- **Control:** `POST /open {"project": NAME}` opens a project, and `"create": true` also makes it. The answer gives the project's server address and folder. An unknown name without `create` is refused, so a misheard name makes nothing. `GET /projects` lists the open ones. Both are HTTP on the socket and need the token as a bearer token. Nothing of the control traffic is logged.
 - **Clear and safe:** the window's title and a coloured banner say who controls it. It doesn't lock itself while controlled.
-- **When the program quits:** the banner says so, the file goes, and control stops. The window then belongs to you. Closing it stops its agent servers.
+- **When the program quits:** the banner says so, and the file and socket go. The window then belongs to you. Closing it stops its agent servers.
 
 ## What's missing
 
