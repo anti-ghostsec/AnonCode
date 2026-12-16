@@ -317,7 +317,7 @@ fn focus_heuristic_prefers_spans_about_the_task() {
 fn one_login_holds_the_shared_settings() {
     use anoncode::supervisor::{Config, Manager, Provider, Settings};
     let dir = tmp("login");
-    let cfg = || Config { root: dir.clone(), base: dir.join(".anoncode"), server_command: Vec::new() };
+    let cfg = || Config { root: dir.clone(), base: dir.join(".anoncode"), server_command: Vec::new(), control_token: None };
 
     let mut m = Manager::new(cfg()).unwrap();
     assert!(!m.has_login());
@@ -380,7 +380,7 @@ fn the_project_list_is_sealed_after_login() {
     projects.create_from("Secret plans", vault()).unwrap();
     assert!(base.join("projects/index.json").is_file());
 
-    let mut m = Manager::new(Config { root: dir.clone(), base: base.clone(), server_command: Vec::new() }).unwrap();
+    let mut m = Manager::new(Config { root: dir.clone(), base: base.clone(), server_command: Vec::new(), control_token: None }).unwrap();
     m.setup("one passphrase").unwrap();
     assert!(!base.join("projects/index.json").exists(), "the plaintext list is gone");
     let names: Vec<String> = m.list().unwrap().into_iter().map(|p| p.name).collect();

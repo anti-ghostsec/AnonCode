@@ -12,6 +12,7 @@
 
 #[cfg(feature = "gui")]
 pub mod api;
+pub mod control;
 pub mod efs;
 pub mod focus;
 pub mod fsx;

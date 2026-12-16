@@ -120,6 +120,17 @@ A plugin runs inside the agent with the agent's access, so import only plugins y
 
 **Web search.** "Searching the web" in Settings is Off, Ask each time or Allowed. It uses Exa's public search, which needs no key. The other providers stay off.
 
+## A window another program controls
+
+`anoncode --controlled-by NAME` opens a window that another program on this computer drives, such as a voice assistant. You can watch it and use it too. It runs with that program's own AnonCode folder (`ANONCODE_HOME`), encrypted the same way as yours, and the program keeps the passphrase, not you.
+
+- **Starting it:** the program writes two lines to the window's stdin: the folder's passphrase (set on first run), then a control token for this launch. Neither goes in the environment or on the command line, where other programs could read it.
+- **The agent servers:** every project's agent server in that window takes the token as its password (user `opencode`). Phones paired with `anoncode pair` keep their own tokens.
+- **Finding it:** once unlocked, the window writes `$XDG_RUNTIME_DIR/app-control/anoncode-<pid>.json` (private to you, no secrets inside). It lists the control address and, for each open project, its id, name, agent server address and folder.
+- **Control:** `POST /open {"project": NAME}` opens a project, and `"create": true` also makes it. The answer gives the project's server address and folder. An unknown name without `create` is refused, so a misheard name makes nothing. `GET /projects` lists the open ones. Both need the token as a bearer token.
+- **Clear and safe:** the window's title and a coloured banner say who controls it. It doesn't lock itself while controlled.
+- **When the program quits:** the banner says so, the file goes, and control stops. The window then belongs to you. Closing it stops its agent servers.
+
 ## What's missing
 
 - A diff view, a terminal and renaming chats.

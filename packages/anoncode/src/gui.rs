@@ -56,6 +56,94 @@ enum Msg {
     Notice { id: String, text: String },
     /// The desktop's file chooser was closed. `None`: there is none.
     Picked { id: String, folder: bool, paths: Option<Vec<PathBuf>> },
+    /// The controlling program asked for this project's tab.
+    Select(String),
+    /// The controlling program's end of stdin closed: it has quit.
+    ControlLost,
+}
+
+/// A window another program controls (see `control`).
+struct Controlled {
+    by: String,
+    title: String,
+    /// The control endpoint's port.
+    port: Option<u16>,
+    /// The discovery file; None without `$XDG_RUNTIME_DIR`.
+    path: Option<PathBuf>,
+    /// The controller has quit: no more control, no discovery file.
+    lost: Arc<AtomicBool>,
+}
+
+impl Controlled {
+    fn publish(&self, projects: &[ProjectView]) {
+        let Some(path) = &self.path else { return };
+        if self.lost.load(Ordering::SeqCst) {
+            return;
+        }
+        let list: Vec<crate::control::Entry> = projects.iter().filter_map(entry).collect();
+        if let Err(e) = crate::control::publish(path, &crate::control::discovery(&self.by, &self.title, self.port, &list)) {
+            eprintln!("anoncode: could not write {}: {e}", path.display());
+        }
+    }
+}
+
+/// An open project as the controlling program sees it.
+fn entry(p: &ProjectView) -> Option<crate::control::Entry> {
+    let server = p.server.as_ref()?;
+    Some(crate::control::Entry { id: p.id.clone(), name: p.name.clone(), url: format!("http://127.0.0.1:{}", server.port), directory: server.agent_work.clone() })
+}
+
+/// The control endpoint: `POST /open {"project": NAME, "create": bool}`
+/// opens a project (making it only when `create` is true) and answers with
+/// where its agent server is; `GET /projects` lists the open ones.
+fn control_request(manager: &Arc<Mutex<Manager>>, tx: &Sender<Msg>, ctx: &egui::Context, lost: &AtomicBool, r: crate::control::Request) -> crate::control::Answer {
+    use serde_json::json;
+    if lost.load(Ordering::SeqCst) {
+        return (410, json!({ "error": "the controlling program has disconnected" }));
+    }
+    let mut m = manager.lock().unwrap();
+    if !m.logged_in() {
+        return (503, json!({ "error": "the window is not unlocked yet" }));
+    }
+    let report = |m: &Manager| {
+        let list = m.list().unwrap_or_default();
+        let _ = tx.send(Msg::Projects(list.clone()));
+        ctx.request_repaint();
+        list
+    };
+    match (r.method.as_str(), r.path.as_str()) {
+        ("GET", "/projects") => {
+            let list = m.list().unwrap_or_default();
+            (200, json!({ "projects": list.iter().filter_map(entry).map(|e| e.json()).collect::<Vec<_>>() }))
+        }
+        ("POST", "/open") => {
+            let name = r.body["project"].as_str().unwrap_or("").trim().to_string();
+            if name.is_empty() {
+                return (400, json!({ "error": "give {\"project\": NAME}" }));
+            }
+            let found = m.list().unwrap_or_default().into_iter().find(|p| p.name.eq_ignore_ascii_case(&name));
+            let id = match found {
+                Some(p) if p.open => p.id,
+                Some(p) if !p.known => return (409, json!({ "error": "this project has its own passphrase: open it in the window" })),
+                Some(p) => match m.open(&p.id) {
+                    Ok(()) => p.id,
+                    Err(e) => return (500, json!({ "error": e.to_string() })),
+                },
+                None if r.body["create"] == true => match m.create(&name) {
+                    Ok(id) => id,
+                    Err(e) => return (500, json!({ "error": e.to_string() })),
+                },
+                None => return (404, json!({ "error": format!("no project called {name:?}; send \"create\": true to make it") })),
+            };
+            let list = report(&m);
+            let _ = tx.send(Msg::Select(id.clone()));
+            match list.iter().find(|p| p.id == id).and_then(entry) {
+                Some(e) => (200, e.json()),
+                None => (500, json!({ "error": "the project opened but its agent server is not listed" })),
+            }
+        }
+        _ => (404, json!({ "error": "unknown request: POST /open or GET /projects" })),
+    }
 }
 
 /// What the poller thread shares with the interface.
@@ -164,6 +252,7 @@ fn attach_dialog(id: &str, dir: PathBuf) -> Dialog {
 }
 
 struct App {
+    controlled: Option<Controlled>,
     manager: Arc<Mutex<Manager>>,
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
@@ -484,7 +573,7 @@ fn request(tx: &Sender<Msg>, ctx: &egui::Context, id: &str, work: impl FnOnce() 
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext<'_>, manager: Manager) -> App {
+    fn new(cc: &eframe::CreationContext<'_>, manager: Manager, control: Option<crate::control::Control>) -> App {
         cc.egui_ctx.add_plugin(Selected::default());
         // A signal only sets QUIT, and an idle window draws no frame to see
         // it: wake the window so it closes (and locks everything).
@@ -498,7 +587,25 @@ impl App {
         let (tx, rx) = channel();
         let has_login = manager.has_login();
         let folders = manager.folders();
+        let manager = Arc::new(Mutex::new(manager));
+        // A controlled window unlocks with the passphrase it was given, and
+        // answers its controller on a loopback port.
+        let mut login_pass = String::new();
+        let controlled = control.map(|c| {
+            login_pass = c.passphrase.to_string();
+            let lost = Arc::new(AtomicBool::new(false));
+            let (m, t, x, l) = (manager.clone(), tx.clone(), cc.egui_ctx.clone(), lost.clone());
+            let port = crate::control::serve(c.token.clone(), move |r| control_request(&m, &t, &x, &l, r)).map_err(|e| eprintln!("anoncode: no control endpoint: {e}")).ok();
+            let (t, x) = (tx.clone(), cc.egui_ctx.clone());
+            crate::control::watch_stdin(move || {
+                let _ = t.send(Msg::ControlLost);
+                x.request_repaint();
+            });
+            Controlled { title: c.title(), by: c.by.clone(), port, path: crate::control::discovery_path(), lost }
+        });
+        let press_login = controlled.is_some();
         App {
+            controlled,
             show_plugins: false,
             plugin_list: Vec::new(),
             plugin_path: String::new(),
@@ -507,7 +614,7 @@ impl App {
             plugin_remove: None,
             plugins_changed: false,
             folders,
-            manager: Arc::new(Mutex::new(manager)),
+            manager,
             tx,
             rx,
             ctx: cc.egui_ctx.clone(),
@@ -516,11 +623,11 @@ impl App {
             selected: String::new(),
             has_login,
             logged_in: false,
-            login_pass: String::new(),
-            login_pass2: String::new(),
+            login_pass2: login_pass.clone(),
+            login_pass,
             login_error: String::new(),
             login_busy: false,
-            press_login: false,
+            press_login,
             settings: Settings::default(),
             show_settings: false,
             started_with: None,
@@ -723,6 +830,21 @@ impl App {
                     if self.projects.is_empty() && self.logged_in {
                         self.creating = true;
                     }
+                    if let Some(c) = self.controlled.as_ref().filter(|_| self.logged_in) {
+                        c.publish(&self.projects);
+                    }
+                }
+                Msg::Select(id) => {
+                    self.selected = id;
+                    self.creating = false;
+                }
+                Msg::ControlLost => {
+                    if let Some(c) = &self.controlled {
+                        c.lost.store(true, Ordering::SeqCst);
+                        if let Some(path) = &c.path {
+                            crate::control::unpublish(path);
+                        }
+                    }
                 }
                 Msg::Done { id, result } => {
                     self.busy.remove(&id);
@@ -749,6 +871,10 @@ impl App {
                             self.has_login = true;
                             self.login_error.clear();
                             self.creating = self.projects.is_empty();
+                            // The ready signal: written even with no project open.
+                            if let Some(c) = &self.controlled {
+                                c.publish(&self.projects);
+                            }
                         }
                         Err(e) => self.login_error = e,
                     }
@@ -2516,6 +2642,18 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         selected_menu(ui.ctx());
+        if let Some(c) = &self.controlled {
+            let lost = c.lost.load(Ordering::SeqCst);
+            let (fill, text) = if lost {
+                (Color32::from_rgb(110, 110, 110), format!("{} disconnected. This window is yours now; it locks and closes like any other.", c.by))
+            } else {
+                (Color32::from_rgb(176, 112, 24), format!("Controlled by {}. You can watch, type, Stop or Send now here too.", c.by))
+            };
+            egui::Frame::new().fill(fill).inner_margin(egui::Margin::symmetric(10, 4)).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(RichText::new(text).strong().color(Color32::WHITE));
+            });
+        }
         if QUIT.load(Ordering::SeqCst) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -2526,7 +2664,8 @@ impl eframe::App for App {
         if ui.ctx().input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
             self.last_input = std::time::Instant::now();
         }
-        let minutes = self.settings.auto_lock_minutes;
+        // A window its controller still drives doesn't lock itself: the controller couldn't unlock it again.
+        let minutes = if self.controlled.as_ref().is_some_and(|c| !c.lost.load(Ordering::SeqCst)) { 0 } else { self.settings.auto_lock_minutes };
         if self.logged_in && minutes > 0 && !self.tabs.values().any(|t| t.working()) && self.last_input.elapsed() > Duration::from_secs(60 * minutes as u64) {
             self.last_input = std::time::Instant::now();
             self.lock_app();
@@ -2570,6 +2709,9 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(path) = self.controlled.as_ref().and_then(|c| c.path.as_ref()) {
+            crate::control::unpublish(path);
+        }
         for tab in self.tabs.values() {
             tab.shared.stop.store(true, Ordering::SeqCst);
         }
@@ -2579,7 +2721,8 @@ impl eframe::App for App {
 
 /// Opens the window and runs until it is closed; every open project is
 /// then sealed and locked.
-pub fn run(cfg: Config) -> Result<()> {
+pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> {
+    let title = control.as_ref().map(|c| c.title()).unwrap_or_else(|| "AnonCode".into());
     let manager = Manager::new(cfg)?;
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
@@ -2588,10 +2731,10 @@ pub fn run(cfg: Config) -> Result<()> {
     }
     let options = eframe::NativeOptions {
         renderer: eframe::Renderer::Glow,
-        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([640.0, 420.0]).with_title("AnonCode").with_app_id("anoncode"),
+        viewport: egui::ViewportBuilder::default().with_inner_size([1180.0, 800.0]).with_min_inner_size([640.0, 420.0]).with_title(title).with_app_id("anoncode"),
         ..Default::default()
     };
-    eframe::run_native("AnonCode", options, Box::new(move |cc| Ok(Box::new(App::new(cc, manager))))).map_err(|e| crate::Error::Other(format!("could not open the window: {e}")))
+    eframe::run_native("AnonCode", options, Box::new(move |cc| Ok(Box::new(App::new(cc, manager, control))))).map_err(|e| crate::Error::Other(format!("could not open the window: {e}")))
 }
 
 /// A script that presses the buttons, for checking the window without a

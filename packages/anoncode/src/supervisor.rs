@@ -47,6 +47,9 @@ pub struct Config {
     pub base: PathBuf,
     /// The command that starts the agent server, for tests. Empty: bun.
     pub server_command: Vec<String>,
+    /// In a window another program controls: its token, the password of
+    /// every agent server instead of a random one (see `control`).
+    pub control_token: Option<zeroize::Zeroizing<String>>,
 }
 
 struct Open {
@@ -514,7 +517,10 @@ impl Manager {
     /// environment.
     fn spawn_server(&self, paths: &ProjectPaths) -> Result<(Child, u16, String, bool)> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
-        let password = random_hex(24)?;
+        let password = match &self.cfg.control_token {
+            Some(token) => token.to_string(),
+            None => random_hex(24)?,
+        };
         let log = fs::File::options().create(true).append(true).open(paths.scratch.join("server.log"))?;
         let home_dir = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
         let exe = std::env::current_exe().unwrap_or_default();

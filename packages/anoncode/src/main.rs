@@ -10,6 +10,8 @@ const HELP: &str = "anoncode: encrypted projects for the opencode agent
   anoncode                                open the AnonCode window
   anoncode list                           list projects
   anoncode focus                          FOCUS compression: JSON request on stdin, report on stdout
+  anoncode --controlled-by NAME           a window another program controls: passphrase
+                                          on stdin line 1, control token on line 2
   anoncode help
 
 The AnonCode folder is $ANONCODE_ROOT, or found from where this program is.
@@ -61,12 +63,20 @@ fn run(args: &[String]) -> Result<(), Error> {
                 return Ok(());
             }
             let server_command = std::env::var("ANONCODE_SERVER_COMMAND").map(|c| c.split_whitespace().map(String::from).collect()).unwrap_or_default();
-            let cfg = Config { root, base, server_command };
+            let control = match args.iter().position(|a| a == "--controlled-by") {
+                Some(i) => {
+                    let by = args.get(i + 1).ok_or_else(|| Error::Other("--controlled-by needs a name".into()))?;
+                    Some(anoncode::control::Control::from_stdin(by).map_err(Error::Other)?)
+                }
+                None => None,
+            };
+            let control_token = control.as_ref().map(|c| c.token.clone());
+            let cfg = Config { root, base, server_command, control_token };
             #[cfg(feature = "gui")]
-            return anoncode::gui::run(cfg);
+            return anoncode::gui::run(cfg, control);
             #[cfg(not(feature = "gui"))]
             {
-                let _ = cfg;
+                let _ = (cfg, control);
                 Err(Error::Other("this build has no window (built without the gui feature)".into()))
             }
         }
