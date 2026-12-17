@@ -14,7 +14,7 @@
 | Project list | Names and creation times are sealed in AnonCode's vault, not kept in a plaintext list. |
 | Working copy | Tools need real files, so while a project is unlocked its files are plaintext under `.anoncode/projects/<id>/run/work`. Locking seals what changed and wipes it. |
 | After a crash | The leftover working copy is sealed at the next unlock before anything else, but only if a sealed marker says AnonCode wrote it out and its folder is still closed to everyone else. Otherwise it is thrown away. |
-| The agent | Runs in a bubblewrap sandbox with an empty environment, so no API key or setting from your shell reaches it. It sees the system folders and a few toolchains read-only (`~/.local/bin`, `~/.cargo/bin`, `~/.rustup`, `~/.bun/bin`, not `~/.cargo` as a whole, which holds registry credentials), the project at `/work`, its own data at `/home/agent`, its build caches at `/cache`, and nothing else of your disk. Its user and machine are called `agent` and `anoncode`. Without bubblewrap AnonCode refuses to start an agent unless the sandbox is turned off in Settings. |
+| The agent | Runs in a bubblewrap sandbox with an empty environment, so no API key or setting from your shell reaches it. It sees the system folders and a few toolchains read-only (`~/.local/bin`, `~/.cargo/bin`, `~/.rustup`, `~/.bun/bin`, not `~/.cargo` as a whole, which holds registry credentials), the project at `/work`, its own data at `/home/agent`, its build caches at `/cache`, and nothing else of your disk. Its user and machine are called `agent` and `anoncode`. Its environment, the server's password included, reaches bubblewrap through a pipe and never sits on a command line, which other programs can read. The sandbox dies with the app, even when the app is killed. Without bubblewrap AnonCode refuses to start an agent unless the sandbox is turned off in Settings. |
 | Network | Nothing goes to opencode's servers: its hosted models, web search, sharing, model-list download and updater are off. The agent may not fetch web pages unless Settings allows it. Requests to a model provider carry a plain user agent and none of the headers naming opencode. |
 | Recovery | None. A lost passphrase means everything is gone. |
 
@@ -130,6 +130,7 @@ A plugin runs inside the agent with the agent's access, so import only plugins y
 - **Control:** `POST /open {"project": NAME}` opens a project, and `"create": true` also makes it. The answer gives the project's server address and folder. An unknown name without `create` is refused, so a misheard name makes nothing. `GET /projects` lists the open ones. Both are HTTP on the socket and need the token as a bearer token. Nothing of the control traffic is logged.
 - **Clear and safe:** the window's title and a coloured banner say who controls it. It doesn't lock itself while controlled.
 - **When the program quits:** the banner says so, and the file and socket go. The window then belongs to you. Closing it stops its agent servers.
+- **If the window is killed:** its agent servers die with it, whether it was closed, sent a signal or crashed. A killed window can't take its file and socket away, so the next controlled window removes any whose process is gone. A program reading the folder should still check that the pid is alive.
 
 ## What's missing
 

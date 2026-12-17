@@ -94,6 +94,23 @@ pub fn discovery_path() -> Option<PathBuf> {
     Some(run.join("app-control").join(format!("anoncode-{}.json", std::process::id())))
 }
 
+/// Takes away the files of AnonCode windows that were killed before they
+/// could clean up: `anoncode-<pid>.json` and `.sock` whose process is gone.
+pub fn sweep_stale(dir: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix("anoncode-") else { continue };
+        let pid = rest.split('.').next().unwrap_or("");
+        let Ok(pid) = pid.parse::<i32>() else { continue };
+        // kill(pid, 0) fails with ESRCH only when no such process exists.
+        let gone = unsafe { libc::kill(pid, 0) } == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+        if gone && (name.ends_with(".json") || name.ends_with(".sock") || name.ends_with(".json.tmp")) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
 /// The control socket, beside the discovery file.
 pub fn socket_path(discovery: &std::path::Path) -> PathBuf {
     discovery.with_extension("sock")
@@ -271,6 +288,23 @@ mod tests {
         assert!(!path.with_extension("json.tmp").exists());
         unpublish(&path);
         assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn files_of_killed_windows_are_swept_and_live_ones_kept() {
+        let dir = std::env::temp_dir().join(format!("anoncode-sweep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live = format!("anoncode-{}.json", std::process::id());
+        // Pid 2^22+1 is above Linux's pid_max ceiling, so no process has it.
+        for name in [live.as_str(), "anoncode-4194305.json", "anoncode-4194305.sock", "other-4194305.json"] {
+            std::fs::write(dir.join(name), "{}").unwrap();
+        }
+        sweep_stale(&dir);
+        assert!(dir.join(&live).exists());
+        assert!(!dir.join("anoncode-4194305.json").exists());
+        assert!(!dir.join("anoncode-4194305.sock").exists());
+        assert!(dir.join("other-4194305.json").exists());
         let _ = std::fs::remove_dir_all(dir);
     }
 }

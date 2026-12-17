@@ -685,6 +685,7 @@ impl Manager {
         }
         argv.extend(["--port".to_string(), port.to_string(), "--hostname".into(), "127.0.0.1".into()]);
 
+        let mut args_fd: Option<i32> = None;
         let mut cmd = if sandboxed {
             let mut c = Command::new(bwrap.unwrap());
             let mut a: Vec<String> = Vec::new();
@@ -742,13 +743,24 @@ impl Manager {
                 add(&["--bind", &c, SANDBOX_CACHE]);
             }
             add(&["--bind", &h, SANDBOX_HOME, "--bind", &w, SANDBOX_WORK, "--chdir", &format!("{SANDBOX_CODE}/packages/cli")]);
-            // No --die-with-parent: it fires when the thread that started the
-            // sandbox ends, not the app. Locking stops the server, and one left
-            // by a crash is stopped at the next unlock.
-            add(&["--unshare-all", "--share-net", "--clearenv"]);
+            // --die-with-parent fires when the thread that started bwrap ends,
+            // so servers are started from one thread that lives as long as the
+            // app (see `spawn_lasting`): a killed or crashed app takes its
+            // sandboxes with it.
+            add(&["--unshare-all", "--share-net", "--clearenv", "--die-with-parent"]);
+            // The environment (the server's password among it) goes through a
+            // pipe, never on bwrap's command line, which any process can read
+            // in /proc/<pid>/cmdline.
+            let mut setenv: Vec<u8> = Vec::new();
             for (k, v) in &env {
-                add(&["--setenv", k, v]);
+                for item in ["--setenv", k.as_str(), v.as_str()] {
+                    setenv.extend_from_slice(item.as_bytes());
+                    setenv.push(0);
+                }
             }
+            let fd = args_pipe(zeroize::Zeroizing::new(setenv))?;
+            add(&["--args", &fd.to_string()]);
+            args_fd = Some(fd);
             a.push("--".into());
             c.args(&a).args(&argv);
             c.env_clear();
@@ -774,8 +786,30 @@ impl Manager {
             use std::os::unix::process::CommandExt;
             // Its own process group, so the whole tree can be stopped.
             cmd.process_group(0);
+            let keep = args_fd;
+            // SAFETY: only async-signal-safe calls between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    // bwrap reads its --args from this end of the pipe.
+                    if let Some(fd) = keep {
+                        if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                    }
+                    // Unsandboxed, the server is told to stop when the app
+                    // dies (bwrap does the same with --die-with-parent).
+                    if keep.is_none() && libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) == -1 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    Ok(())
+                });
+            }
         }
-        let mut child = cmd.spawn().map_err(|e| other(format!("could not start the agent server: {e}")))?;
+        let spawned = spawn_lasting(cmd);
+        if let Some(fd) = args_fd {
+            unsafe { libc::close(fd) };
+        }
+        let mut child = spawned.map_err(|e| other(format!("could not start the agent server: {e}")))?;
         fs::write(paths.run.join("server.pid"), child.id().to_string())?;
 
         let basic = B64.encode(format!("opencode:{password}"));
@@ -889,6 +923,49 @@ impl Manager {
         }
         Ok(out)
     }
+}
+
+/// A pipe holding `data`, written by a short-lived thread so a large
+/// environment can't fill the pipe and block. Returns the read end
+/// (close-on-exec; the child clears that flag for itself).
+fn args_pipe(data: zeroize::Zeroizing<Vec<u8>>) -> std::io::Result<i32> {
+    use std::os::fd::FromRawFd;
+    let mut fds = [0i32; 2];
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut write = unsafe { fs::File::from_raw_fd(fds[1]) };
+    std::thread::spawn(move || {
+        use std::io::Write;
+        let _ = write.write_all(&data);
+    });
+    Ok(fds[0])
+}
+
+/// Starts `cmd` from a thread that runs for the app's whole life. Linux ties
+/// a child's parent-death signal (bwrap's --die-with-parent, PR_SET_PDEATHSIG)
+/// to the thread that forked it, so a server started from a worker thread
+/// would be killed when that worker finished.
+fn spawn_lasting(cmd: Command) -> std::io::Result<Child> {
+    use std::sync::mpsc::{channel, Sender};
+    use std::sync::{Mutex, OnceLock};
+    type Job = (Command, Sender<std::io::Result<Child>>);
+    static SPAWNER: OnceLock<Mutex<Sender<Job>>> = OnceLock::new();
+    let spawner = SPAWNER.get_or_init(|| {
+        let (tx, rx) = channel::<Job>();
+        std::thread::Builder::new()
+            .name("anoncode-spawner".into())
+            .spawn(move || {
+                for (mut cmd, reply) in rx {
+                    let _ = reply.send(cmd.spawn());
+                }
+            })
+            .expect("spawner thread");
+        Mutex::new(tx)
+    });
+    let (reply, answer) = channel();
+    spawner.lock().unwrap_or_else(|e| e.into_inner()).send((cmd, reply)).map_err(|_| std::io::Error::other("the spawner thread is gone"))?;
+    answer.recv().map_err(|_| std::io::Error::other("the spawner thread is gone"))?
 }
 
 fn stop(child: &mut Child) {

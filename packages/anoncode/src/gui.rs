@@ -589,13 +589,16 @@ impl App {
         let folders = manager.folders();
         let manager = Arc::new(Mutex::new(manager));
         // A controlled window unlocks with the passphrase it was given, and
-        // answers its controller on a loopback port.
+        // answers its controller on a unix socket.
         let mut login_pass = String::new();
         let controlled = control.map(|c| {
             login_pass = c.passphrase.to_string();
             let lost = Arc::new(AtomicBool::new(false));
             let (m, t, x, l) = (manager.clone(), tx.clone(), cc.egui_ctx.clone(), lost.clone());
             let path = crate::control::discovery_path();
+            if let Some(dir) = path.as_deref().and_then(std::path::Path::parent) {
+                crate::control::sweep_stale(dir);
+            }
             // No $XDG_RUNTIME_DIR: no private folder for the socket, so no control.
             let socket = path.as_deref().map(crate::control::socket_path).filter(|socket| match crate::control::serve(socket, c.token.clone(), move |r| control_request(&m, &t, &x, &l, r)) {
                 Ok(()) => true,
