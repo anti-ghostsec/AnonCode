@@ -50,7 +50,7 @@ enum Msg {
     Permissions { id: String, list: Vec<Value> },
     Models { id: String, list: Vec<Value> },
     Integrations { id: String, list: Vec<Value> },
-    Commands { id: String, names: Vec<String> },
+    Commands { id: String, list: Vec<(String, String)> },
     /// A chat was started for a first message.
     Started { id: String, session: String },
     Notice { id: String, text: String },
@@ -201,7 +201,13 @@ struct Tab {
     permissions: Vec<Value>,
     models: Vec<Value>,
     integrations: Vec<Value>,
-    commands: Vec<String>,
+    /// `(name, description)`, sorted by name.
+    commands: Vec<(String, String)>,
+    /// The highlighted line of the command menu.
+    command_pick: usize,
+    /// The message box text the command menu was closed for (Escape), so it
+    /// stays closed until the text changes.
+    command_closed: Option<String>,
     /// `(provider, model)` for new chats and the next message.
     model: Option<(String, String)>,
     composer: String,
@@ -338,6 +344,33 @@ fn text(v: &Value, key: &str) -> String {
     v.get(key).and_then(Value::as_str).unwrap_or("").to_string()
 }
 
+/// The commands to offer while a command name is being typed: `/` and the
+/// start of a name, with nothing after it yet. Names that start with what
+/// was typed come first, then names that only contain it.
+fn command_matches(commands: &[(String, String)], typed: &str) -> Vec<usize> {
+    let Some(word) = typed.strip_prefix('/') else { return Vec::new() };
+    if word.contains(char::is_whitespace) {
+        return Vec::new();
+    }
+    let word = word.to_lowercase();
+    let mut first = Vec::new();
+    let mut rest = Vec::new();
+    for (i, (name, _)) in commands.iter().enumerate() {
+        let name = name.to_lowercase();
+        if name.starts_with(&word) {
+            first.push(i);
+        } else if name.contains(&word) {
+            rest.push(i);
+        }
+    }
+    // A name typed in full leaves nothing to pick.
+    if first.len() == 1 && commands[first[0]].0.eq_ignore_ascii_case(&word) && rest.is_empty() {
+        return Vec::new();
+    }
+    first.extend(rest);
+    first
+}
+
 fn clip(s: &str, n: usize) -> String {
     if s.chars().count() <= n {
         s.to_string()
@@ -353,6 +386,7 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
     let mut shown = String::new();
     let mut round = 0u32;
     let mut providers_known = false;
+    let mut commands_known = false;
     // The chat on screen: its id and its messages by id (ids sort by time).
     let mut loaded: (String, BTreeMap<String, Value>) = Default::default();
     let send = |msg: Msg| {
@@ -381,8 +415,13 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
                 providers_known = !list.is_empty();
                 send(Msg::Integrations { id: id.clone(), list });
             }
+        }
+        // Plugins add their commands as they start, after the first ask, so
+        // ask until there are some, and now and then after that.
+        if round == 0 || refresh || (!commands_known && round % 3 == 0) || round % 60 == 0 {
             if let Ok(list) = client.commands() {
-                send(Msg::Commands { id: id.clone(), names: list.iter().map(|c| text(c, "name")).collect() });
+                commands_known = !list.is_empty();
+                send(Msg::Commands { id: id.clone(), list: list.iter().map(|c| (text(c, "name"), text(c, "description"))).collect() });
             }
         }
         if round % 6 == 0 || refresh || shared.sessions_changed.swap(false, Ordering::SeqCst) {
@@ -551,6 +590,8 @@ impl Tab {
             models: Vec::new(),
             integrations: Vec::new(),
             commands: Vec::new(),
+            command_pick: 0,
+            command_closed: None,
             model,
             composer: String::new(),
             attachments: Vec::new(),
@@ -1036,9 +1077,10 @@ impl App {
                         self.reconcile(&id);
                     }
                 }
-                Msg::Commands { id, names } => {
+                Msg::Commands { id, mut list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
-                        tab.commands = names;
+                        list.sort();
+                        tab.commands = list;
                     }
                 }
                 Msg::Started { id, session } => {
@@ -1845,6 +1887,48 @@ impl App {
                         // most a third of the window, so the buttons and what
                         // is being typed stay in view.
                         let max_text = (window_height / 3.0).clamp(60.0, 320.0);
+                        // While a command name is being typed, a menu of the
+                        // matching commands opens above the box: Up and Down
+                        // move, Tab or Enter fill it in, Escape closes it.
+                        let matches = command_matches(&tab.commands, &tab.composer);
+                        if tab.command_closed.as_ref().is_some_and(|t| *t != tab.composer) {
+                            tab.command_closed = None;
+                        }
+                        // The box's id from the last frame: the menu and its keys
+                        // only work while the box has the focus.
+                        let box_id = egui::Id::unique(("composer-box", &id));
+                        let focused = ui.data(|d| d.get_temp::<egui::Id>(box_id)).is_some_and(|e| ui.memory(|m| m.has_focus(e)));
+                        let menu = focused && !matches.is_empty() && tab.command_closed.is_none();
+                        let mut fill = None;
+                        let mut moved = false;
+                        if menu {
+                            tab.command_pick = tab.command_pick.min(matches.len() - 1);
+                            let (up, down, tab_key, enter, escape) = ui.input_mut(|i| {
+                                let none = egui::Modifiers::NONE;
+                                (
+                                    i.consume_key(none, Key::ArrowUp),
+                                    i.consume_key(none, Key::ArrowDown),
+                                    i.consume_key(none, Key::Tab),
+                                    i.consume_key(none, Key::Enter),
+                                    i.consume_key(none, Key::Escape),
+                                )
+                            });
+                            if up {
+                                tab.command_pick = tab.command_pick.checked_sub(1).unwrap_or(matches.len() - 1);
+                            }
+                            if down {
+                                tab.command_pick = (tab.command_pick + 1) % matches.len();
+                            }
+                            moved = up || down;
+                            if tab_key || enter {
+                                fill = Some(matches[tab.command_pick]);
+                            }
+                            if escape {
+                                tab.command_closed = Some(tab.composer.clone());
+                            }
+                        } else {
+                            tab.command_pick = 0;
+                        }
                         let follow = egui::Id::unique(("composer-follow", &id));
                         let edit = ScrollArea::vertical()
                             .id_salt("composer")
@@ -1854,7 +1938,7 @@ impl App {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let out = TextEdit::multiline(&mut tab.composer)
-                                    .hint_text("Ask anything. /loop and /focus are commands.")
+                                    .hint_text("Ask anything. Type / for commands.")
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
@@ -1879,6 +1963,52 @@ impl App {
                             })
                             .inner;
                         edit_menu(&edit, &mut tab.composer, false);
+                        ui.data_mut(|d| d.insert_temp(box_id, edit.id));
+                        // While the menu is open (judged on the text as it is now,
+                        // for the next key), Tab and Escape are its keys instead of
+                        // moving focus or leaving the box.
+                        let open_next = !command_matches(&tab.commands, &tab.composer).is_empty() && tab.command_closed.as_ref().is_none_or(|t| *t != tab.composer);
+                        ui.memory_mut(|m| m.set_focus_lock_filter(edit.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: open_next, escape: open_next }));
+                        if menu && fill.is_none() && tab.command_closed.is_none() {
+                            let pick = tab.command_pick;
+                            let width = edit.rect.width().min(560.0);
+                            egui::Area::new(egui::Id::unique(("command-menu", &id)))
+                                .order(egui::Order::Foreground)
+                                .fade_in(false)
+                                .fixed_pos(edit.rect.left_top() - egui::vec2(0.0, 6.0))
+                                .pivot(egui::Align2::LEFT_BOTTOM)
+                                .show(ui.ctx(), |ui| {
+                                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                                        ui.set_width(width);
+                                        ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                                            for (i, &n) in matches.iter().enumerate() {
+                                                let (name, about) = &tab.commands[n];
+                                                let line = ui.add(egui::Button::selectable(
+                                                    i == pick,
+                                                    RichText::new(format!("/{name}")).strong(),
+                                                ).right_text(RichText::new(clip(about, 70)).weak()));
+                                                if i == pick && moved {
+                                                    line.scroll_to_me(None);
+                                                }
+                                                if line.clicked() {
+                                                    fill = Some(n);
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                        }
+                        if let Some(n) = fill {
+                            tab.composer = format!("/{} ", tab.commands[n].0);
+                            tab.command_pick = 0;
+                            // The cursor goes to the end, after the space.
+                            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                                let end = egui::text::CCursor::new(tab.composer.chars().count());
+                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                state.store(ui.ctx(), edit.id);
+                            }
+                            ui.memory_mut(|m| m.request_focus(edit.id));
+                        }
                         let enter = ui.memory(|m| m.has_focus(edit.id)) && ui.input(|i| i.key_pressed(Key::Enter) && !i.modifiers.shift);
                         let mut send = enter;
                         let mut now = enter && working && ui.input(|i| i.modifiers.command);
@@ -1923,7 +2053,7 @@ impl App {
                     let message = std::mem::take(&mut tab.composer).trim().to_string();
                     let command = message.strip_prefix('/').and_then(|rest| {
                         let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-                        tab.commands.iter().any(|c| c == name).then(|| (name.to_string(), args.trim().to_string()))
+                        tab.commands.iter().any(|(c, _)| c == name).then(|| (name.to_string(), args.trim().to_string()))
                     });
                     if tab.model.is_none() {
                         tab.notice = "Choose a model first. If the list is empty, add a provider's API key in Settings (top right).".into();
@@ -2979,6 +3109,7 @@ mod selftest {
                 eprintln!("selftest: message box: {:?}", app.tabs.get(&id).map(|t| t.composer.clone()).unwrap_or_default());
                 eprintln!("selftest: passphrase box holds {} characters", app.login_pass.chars().count());
                 eprintln!("selftest: attachments: {:?}", app.tabs.get(&id).map(|t| t.attachments.clone()).unwrap_or_default());
+                eprintln!("selftest: commands: {:?}", app.tabs.get(&id).map(|t| t.commands.iter().map(|c| c.0.clone()).collect::<Vec<_>>()).unwrap_or_default());
                 eprintln!("selftest: scale {} pointer {:?} screen {:?}", ctx.pixels_per_point(), ctx.input(|i| i.pointer.latest_pos()), ctx.content_rect());
                 true
             }
@@ -3146,5 +3277,41 @@ mod wrap_tests {
         let shell = serde_json::json!({"type": "shell", "command": "find / -name '*.mkv' -newer /tmp/stamp -size +100M -print 2>/dev/null | sort | head -n 50"});
         assert!(text_edge_after(|ui| tool(ui, 0, &part)) <= 320.0);
         assert!(text_edge_after(|ui| message(ui, &shell, &BTreeMap::new())) <= 320.0);
+    }
+}
+
+#[cfg(test)]
+mod command_menu_tests {
+    use super::*;
+
+    fn list() -> Vec<(String, String)> {
+        ["focus", "lessons", "loop", "prompt", "review"].iter().map(|n| (n.to_string(), String::new())).collect()
+    }
+
+    fn names(typed: &str) -> Vec<String> {
+        let l = list();
+        command_matches(&l, typed).into_iter().map(|i| l[i].0.clone()).collect()
+    }
+
+    #[test]
+    fn slash_alone_offers_every_command() {
+        assert_eq!(names("/"), ["focus", "lessons", "loop", "prompt", "review"]);
+    }
+
+    #[test]
+    fn names_that_start_with_the_text_come_first() {
+        assert_eq!(names("/lo"), ["loop"]);
+        assert_eq!(names("/o"), ["focus", "lessons", "loop", "prompt"]);
+        assert_eq!(names("/re"), ["review"]);
+        assert_eq!(names("/L"), ["lessons", "loop"]);
+        assert_eq!(names("/e")[0], "lessons", "no name starts with e, so those containing it follow in order");
+    }
+
+    #[test]
+    fn closed_for_plain_text_arguments_and_full_names() {
+        assert!(names("hello").is_empty());
+        assert!(names("/loop start").is_empty());
+        assert!(names("/loop").is_empty());
+        assert!(names("/zzz").is_empty());
     }
 }

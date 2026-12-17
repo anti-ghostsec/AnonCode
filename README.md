@@ -22,6 +22,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - Your own instructions for every chat (Settings) and for one chat (`/prompt`), starting from AnonCode's default rules
 - A writing plugin keeps replies free of chatbot filler, and uses a full rewrite guide when you ask for text to sound human
 - Every request tells the agent the free space, memory, cores and VPN state of the machine, so it can see a download won't fit before starting it; with a VPN down that was up, it asks before going online
+- Type `/` in the message box for a menu of the commands the agent has, with what each does: arrows to move, Tab or Enter to fill one in, Escape to close it
 - Send while the agent works and it reads your message after its current step; **Send now** (or Ctrl+Enter) stops the step and has it read the message at once
 - **Stop** ends the agent's turn. If it is stuck and keeps going, click Stop again to force it: the project's agent restarts and that turn is closed for good. A turn cut off by a restart (a lock, a crash) is picked up again once at most, so a turn that hangs can't trap a chat
 - Another program (a voice assistant, say) can open and drive its own AnonCode window with `--controlled-by`, encrypted like yours, which you can watch
