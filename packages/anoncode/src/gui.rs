@@ -153,9 +153,18 @@ fn control_request(manager: &Arc<Mutex<Manager>>, tx: &Sender<Msg>, ctx: &egui::
                 return (400, json!({ "error": "give {\"project\": NAME or ID, \"session\": CHAT_ID}" }));
             }
             let list = m.list().unwrap_or_default();
+            drop(m);
             let Some(p) = list.iter().find(|p| p.open && (p.id == name || p.name.eq_ignore_ascii_case(name))) else {
                 return (404, json!({ "error": format!("no open project called {name:?}") }));
             };
+            // A chat the project's server says it doesn't have is refused, so a
+            // controller trying each project restarts only the right one. A
+            // server that doesn't answer is stuck: it is restarted all the same.
+            if let Some(server) = &p.server {
+                if Client::new(server).has_session(session) == Some(false) {
+                    return (404, json!({ "error": format!("project {:?} has no chat {session:?}", p.name) }));
+                }
+            }
             let _ = tx.send(Msg::ForceStop { id: p.id.clone(), session: session.to_string() });
             ctx.request_repaint();
             (202, json!({ "id": p.id, "forceStopping": session }))

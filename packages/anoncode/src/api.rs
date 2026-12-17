@@ -38,6 +38,23 @@ impl Client {
         }
     }
 
+    /// Whether this project has the chat: Some(true) or Some(false) when the
+    /// server says so within a few seconds, None when it doesn't answer
+    /// (a stuck server, the case force-stop is for).
+    pub fn has_session(&self, id: &str) -> Option<bool> {
+        let quick = ureq::AgentBuilder::new().timeout_connect(Duration::from_secs(2)).timeout(Duration::from_secs(5)).build();
+        let answer = quick
+            .get(&format!("{}/api/session/{}", self.base, percent(id)))
+            .set("authorization", &self.auth)
+            .set("x-opencode-directory", &percent(&self.directory))
+            .call();
+        match answer {
+            Ok(_) => Some(true),
+            Err(ureq::Error::Status(404, _)) => Some(false),
+            Err(_) => None,
+        }
+    }
+
     pub fn directory(&self) -> &str {
         &self.directory
     }
