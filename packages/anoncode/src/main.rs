@@ -15,7 +15,11 @@ const HELP: &str = "anoncode: encrypted projects for the opencode agent
   anoncode help
 
 The AnonCode folder is $ANONCODE_ROOT, or found from where this program is.
-Everything it stores is under <folder>/.anoncode (or $ANONCODE_HOME).";
+Everything it stores is under <folder>/.anoncode (or $ANONCODE_HOME).
+
+On start the window puts an `anoncode` command in ~/.local/bin and a menu
+entry in ~/.local/share/applications that start this copy, unless other
+ones are there already. ANONCODE_NO_LAUNCHER=1 turns that off.";
 
 /// The folder holding `packages/cli`: `$ANONCODE_ROOT`, or the nearest
 /// one above this program or the current folder.
@@ -70,6 +74,17 @@ fn run(args: &[String]) -> Result<(), Error> {
                 }
                 None => None,
             };
+            // An `anoncode` command and menu entry in the user's own folders, for
+            // the copy that runs. Not for test runs with a home of their own.
+            if std::env::var_os("ANONCODE_HOME").is_none() && std::env::var_os("ANONCODE_NO_LAUNCHER").is_none() {
+                if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+                    let data = std::env::var("XDG_DATA_DIRS").ok().filter(|d| !d.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+                    let data: Vec<PathBuf> = data.split(':').map(PathBuf::from).collect();
+                    if let Err(e) = anoncode::launcher::install(&home, &root, std::env::var_os("PATH").as_deref(), &data) {
+                        eprintln!("anoncode: couldn't write the anoncode command or menu entry: {e}");
+                    }
+                }
+            }
             let control_token = control.as_ref().map(|c| c.token.clone());
             let cfg = Config { root, base, server_command, control_token };
             #[cfg(feature = "gui")]

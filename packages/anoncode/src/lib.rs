@@ -19,6 +19,7 @@ pub mod fsx;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod http;
+pub mod launcher;
 pub mod plugins;
 pub mod projects;
 pub mod runspace;
