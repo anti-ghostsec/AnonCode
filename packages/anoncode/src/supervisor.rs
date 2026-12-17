@@ -317,6 +317,8 @@ pub struct Manager {
     open: BTreeMap<String, Open>,
     /// The app's vault, while logged in.
     app: Option<Store>,
+    /// Chats force-stopped in each project, closed by its next server at boot.
+    force_stopped: BTreeMap<String, Vec<String>>,
 }
 
 fn other(msg: impl Into<String>) -> Error {
@@ -331,7 +333,7 @@ impl Manager {
 
     pub fn new(cfg: Config) -> Result<Manager> {
         create_private_dir(&cfg.base)?;
-        Ok(Manager { projects: Projects::new(&cfg.base), cfg, open: BTreeMap::new(), app: None })
+        Ok(Manager { projects: Projects::new(&cfg.base), cfg, open: BTreeMap::new(), app: None, force_stopped: BTreeMap::new() })
     }
 
     fn logged_in_with(&mut self, vault: Vault) -> Result<()> {
@@ -428,6 +430,21 @@ impl Manager {
         self.open(id)
     }
 
+    /// Stops a chat that Stop could not: the project's agent server is
+    /// killed and started again, and the new one closes that chat's turn as
+    /// stopped instead of resuming it. Files and chats are sealed in between,
+    /// as on a lock.
+    pub fn force_stop(&mut self, id: &str, session: &str) -> Result<()> {
+        if !self.open.contains_key(id) {
+            return Ok(());
+        }
+        if session.is_empty() || !session.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
+            return Err(other("not a chat id"));
+        }
+        self.force_stopped.entry(id.to_string()).or_default().push(session.to_string());
+        self.reopen(id)
+    }
+
     /// The projects open now.
     pub fn open_ids(&self) -> Vec<String> {
         self.open.keys().cloned().collect()
@@ -496,7 +513,8 @@ impl Manager {
         create_private_dir(&paths.work)?;
         create_private_dir(&paths.home)?;
         rename_agent_folders(&paths.home, &paths.cache)?;
-        let (child, port, password, sandboxed) = self.spawn_server(&paths)?;
+        let stopped = self.force_stopped.remove(id).unwrap_or_default();
+        let (child, port, password, sandboxed) = self.spawn_server(&paths, &stopped)?;
         self.open.insert(id.to_string(), Open { vault, port, password, child, sandboxed });
         Ok(())
     }
@@ -515,7 +533,7 @@ impl Manager {
     /// Without bubblewrap it refuses to start, unless `ANONCODE_NO_SANDBOX`
     /// is set: then the agent runs as the user, still with an empty
     /// environment.
-    fn spawn_server(&self, paths: &ProjectPaths) -> Result<(Child, u16, String, bool)> {
+    fn spawn_server(&self, paths: &ProjectPaths, force_stopped: &[String]) -> Result<(Child, u16, String, bool)> {
         let port = TcpListener::bind(("127.0.0.1", 0))?.local_addr()?.port();
         let password = match &self.cfg.control_token {
             Some(token) => token.to_string(),
@@ -670,6 +688,15 @@ impl Manager {
         env.push(("ANONCODE_FOCUS_SHARE".into(), settings.focus_share.clamp(20, 95).to_string()));
         env.push(("ANONCODE_FOCUS_DRAFT".into(), if settings.focus_draft == FocusDraft::Model { "model".into() } else { "quick".into() }));
         env.push(("ANONCODE_FOCUS_ROLLOUTS".into(), settings.focus_rollouts.clamp(1, 5).to_string()));
+        // A turn cut off by a restart is resumed once at most: one that
+        // hangs again is closed instead of coming back on every reopen.
+        env.push(("ANONCODE_MAX_RESUMES".into(), "1".into()));
+        // This server is the only one on the project's database (any earlier
+        // one is stopped first), so it may sweep turns a restart cut off.
+        env.push(("ANONCODE_SOLE_SERVER".into(), "1".into()));
+        if !force_stopped.is_empty() {
+            env.push(("ANONCODE_FORCE_STOPPED".into(), force_stopped.join(",")));
+        }
         if let Ok(budget) = std::env::var("ANONCODE_FOCUS_BUDGET") {
             env.push(("ANONCODE_FOCUS_BUDGET".into(), budget));
         }

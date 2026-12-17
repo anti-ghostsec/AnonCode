@@ -1,11 +1,15 @@
 export * as Photon from "./photon.js"
 
-import { Effect, Exit, Schema, Semaphore } from "effect"
+import { Duration, Effect, Exit, Schema, Semaphore } from "effect"
 import type { Worker } from "node:worker_threads"
 import type { FileSystem } from "../filesystem.js"
 import { DecodeError, ResizerUnavailableError, SizeError, type Limits } from "../image.js"
 import { PhotonNormalize } from "./photon-normalize.js"
 import type { Reply, Request } from "./photon-worker.js"
+
+// An image the decoder can't finish with in this time counts as undecodable:
+// the worker is discarded and the turn goes on without the image.
+const REQUEST_TIMEOUT = Duration.seconds(30)
 
 // The worker holds photon's wasm heap (hundreds of MB after a large image);
 // terminating it when idle returns that memory to the OS.
@@ -66,7 +70,11 @@ const request = (worker: Worker, content: PhotonNormalize.Content, limits: Reado
     return Effect.sync(cleanup)
   })
 
-export function makeWith(spawn: Effect.Effect<Worker, WorkerUnavailableError>, idleMillis = WORKER_IDLE_MILLIS) {
+export function makeWith(
+  spawn: Effect.Effect<Worker, WorkerUnavailableError>,
+  idleMillis = WORKER_IDLE_MILLIS,
+  timeout: Duration.Input = REQUEST_TIMEOUT,
+) {
   // One request at a time, so a worker never holds a queue that a panic could
   // take down with it, and a stale reply can never answer the next request.
   const permit = Semaphore.makeUnsafe(1)
@@ -99,7 +107,14 @@ export function makeWith(spawn: Effect.Effect<Worker, WorkerUnavailableError>, i
       Effect.gen(function* () {
         clearTimeout(idle)
         const worker = current ?? (yield* restore(spawn).pipe(Effect.flatMap(track)))
-        return yield* restore(request(worker, content, limits)).pipe(
+        return yield* restore(
+          request(worker, content, limits).pipe(
+            Effect.timeoutOrElse({
+              duration: timeout,
+              orElse: () => Effect.die(new Error("photon took too long with this image")),
+            }),
+          ),
+        ).pipe(
           Effect.onExit((exit) =>
             Effect.sync(() => {
               if (Exit.isFailure(exit)) return discard(worker)
@@ -128,6 +143,9 @@ export function makeWith(spawn: Effect.Effect<Worker, WorkerUnavailableError>, i
     if (!PhotonNormalize.available) return yield* new ResizerUnavailableError()
     const result = useWorker
       ? yield* inWorker(content, limits).pipe(
+          // A worker that panicked or ran out of time was discarded; the image
+          // is reported as undecodable instead of failing or stalling the turn.
+          Effect.catchDefect(() => Effect.succeed<PhotonNormalize.Result>({ _tag: "DecodeError" })),
           Effect.catchTag("Image.Photon.WorkerUnavailableError", (error) => {
             if (!useWorker) return inProcess(content, limits)
             useWorker = false

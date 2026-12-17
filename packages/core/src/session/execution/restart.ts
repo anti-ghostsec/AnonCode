@@ -18,8 +18,23 @@ const CONTINUE_AFTER_SERVER_RESTART =
 
 const RESUME_EXHAUSTED = {
   type: "aborted",
-  message: "Execution was interrupted repeatedly and will not be resumed automatically.",
+  message: "This turn was cut off by a restart again, so it will not be resumed automatically. Send a message to carry on.",
 } as const
+
+// AnonCode: chats the user force-stopped (their server was killed mid-turn).
+// Their turns are closed as stopped at boot instead of resumed.
+const FORCE_STOPPED = "ANONCODE_FORCE_STOPPED"
+// AnonCode: how many times a turn may be resumed after a restart.
+const MAX_RESUMES = "ANONCODE_MAX_RESUMES"
+
+const fromEnv = (): Options & { readonly forceStopped?: ReadonlyArray<string> } => {
+  const max = Number.parseInt(process.env[MAX_RESUMES] ?? "", 10)
+  const stopped = (process.env[FORCE_STOPPED] ?? "").split(",").filter(Boolean)
+  return {
+    ...(Number.isInteger(max) && max >= 0 ? { maxAttempts: max } : {}),
+    ...(stopped.length > 0 ? { forceStopped: stopped } : {}),
+  }
+}
 
 export interface Options {
   /**
@@ -29,6 +44,8 @@ export interface Options {
    * never accumulate: the budget is per-turn, not per-session.
    */
   readonly maxAttempts?: number
+  /** Sessions whose orphaned turn is closed as stopped instead of resumed. */
+  readonly forceStopped?: ReadonlyArray<string>
 }
 
 const DEFAULT_MAX_ATTEMPTS = 10
@@ -74,6 +91,21 @@ export const layer = (options?: Options) =>
       const sessions = yield* Session.Service
       const scope = yield* Effect.scope
       const maxAttempts = options?.maxAttempts ?? DEFAULT_MAX_ATTEMPTS
+      const forceStopped = new Set(options?.forceStopped ?? [])
+
+      // Closed the way Stop closes a turn: background work cancelled, the claim
+      // (if any) released with the terminal event. A chat with no claim is
+      // closed too: its history may lack the end of an earlier turn, which is
+      // what keeps a client showing it as working.
+      const closeForceStopped = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
+        if (!(yield* store.get(sessionID))) return
+        yield* jobs.cancel(sessionID)
+        yield* bus.publish(
+          SessionEvent.Execution.Interrupted,
+          { sessionID, reason: "user" },
+          { commit: () => store.release(sessionID) },
+        )
+      })
 
       const prepareResume = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         // Durable before the resume runs, so a crash inside the resumed turn is
@@ -221,6 +253,12 @@ export const layer = (options?: Options) =>
       return Service.of({
         resumeSuspendedSessions: Effect.gen(function* () {
           const active = yield* execution.active
+          yield* Effect.forEach(
+            [...forceStopped].map((id) => SessionSchema.ID.make(id)).filter((sessionID) => !active.has(sessionID)),
+            closeForceStopped,
+            { discard: true },
+          )
+          forceStopped.clear()
           const pending = yield* jobs.pendingBackground
           const children = pending.flatMap((background) =>
             background.status === "running" && background.recovery.kind === "subagent"
@@ -263,6 +301,6 @@ export const layer = (options?: Options) =>
 
 export const node = makeGlobalNode({
   service: Service,
-  layer: layer(),
+  layer: layer(fromEnv()),
   deps: [SessionStore.node, SessionExecution.node, Bus.node, Job.node, Session.node],
 })

@@ -315,6 +315,47 @@ describe("SessionExecution lifecycle", () => {
     }),
   )
 
+  it.effect("closes a force-stopped turn as stopped at boot instead of resuming it", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const stopped = Session.ID.make("ses_force_stopped")
+      const other = Session.ID.make("ses_resumed_normally")
+      // Its turn ended without a terminal, so it holds no claim, but it is force-stopped too.
+      const unclaimed = Session.ID.make("ses_force_stopped_unclaimed")
+      yield* seedSessions(database, [stopped, other], { time_suspended: Date.now() })
+      yield* seedSessions(database, [unclaimed], {})
+
+      const drained: string[] = []
+      const interrupted: SessionEvent.Execution.Interrupted[] = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const started = yield* Deferred.make<void>()
+      const context = yield* buildExecution(
+        scope,
+        ({ sessionID: id }) =>
+          Effect.sync(() => {
+            drained.push(id)
+            Deferred.doneUnsafe(started, Effect.void)
+          }),
+        { forceStopped: [stopped, unclaimed, "ses_missing"] },
+      )
+      const execution = Context.get(context, SessionExecution.Service)
+      const restart = Context.get(context, SessionRestart.Service)
+      yield* bus.project(SessionEvent.Execution.Interrupted, (event) => Effect.sync(() => void interrupted.push(event)))
+
+      yield* restart.resumeSuspendedSessions
+      yield* Deferred.await(started)
+      yield* Effect.forEach([stopped, other], execution.awaitIdle, { discard: true })
+      expect(interrupted.map((event) => [event.data.sessionID, event.data.reason])).toEqual([
+        [stopped, "user"],
+        [unclaimed, "user"],
+      ])
+      expect(yield* claims(database)).toEqual({ [stopped]: false, [other]: false, [unclaimed]: false })
+      expect(drained).toEqual([other])
+    }),
+  )
+
   it.effect("counts every resume durably and never consumes the claim it recovers", () =>
     Effect.gen(function* () {
       const database = yield* Database.Service

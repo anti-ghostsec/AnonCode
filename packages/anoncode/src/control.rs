@@ -227,6 +227,8 @@ fn answer(mut stream: UnixStream, token: &str, handle: &impl Fn(Request) -> Answ
     let text = body.to_string();
     let reason = match status {
         200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
         401 => "Unauthorized",
         404 => "Not Found",
         409 => "Conflict",

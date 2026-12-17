@@ -54,6 +54,9 @@ enum Msg {
     /// A chat was started for a first message.
     Started { id: String, session: String },
     Notice { id: String, text: String },
+    /// Stop was clicked again while the agent kept working: restart the
+    /// project's agent and close this chat's turn.
+    ForceStop { id: String, session: String },
     /// The desktop's file chooser was closed. `None`: there is none.
     Picked { id: String, folder: bool, paths: Option<Vec<PathBuf>> },
     /// The controlling program asked for this project's tab.
@@ -142,7 +145,22 @@ fn control_request(manager: &Arc<Mutex<Manager>>, tx: &Sender<Msg>, ctx: &egui::
                 None => (500, json!({ "error": "the project opened but its agent server is not listed" })),
             }
         }
-        _ => (404, json!({ "error": "unknown request: POST /open or GET /projects" })),
+        ("POST", "/force-stop") => {
+            // For a chat that the agent API's interrupt did not stop: the
+            // project's agent is restarted and the chat's turn closed.
+            let (name, session) = (r.body["project"].as_str().unwrap_or("").trim(), r.body["session"].as_str().unwrap_or("").trim());
+            if name.is_empty() || session.is_empty() {
+                return (400, json!({ "error": "give {\"project\": NAME or ID, \"session\": CHAT_ID}" }));
+            }
+            let list = m.list().unwrap_or_default();
+            let Some(p) = list.iter().find(|p| p.open && (p.id == name || p.name.eq_ignore_ascii_case(name))) else {
+                return (404, json!({ "error": format!("no open project called {name:?}") }));
+            };
+            let _ = tx.send(Msg::ForceStop { id: p.id.clone(), session: session.to_string() });
+            ctx.request_repaint();
+            (202, json!({ "id": p.id, "forceStopping": session }))
+        }
+        _ => (404, json!({ "error": "unknown request: POST /open, POST /force-stop or GET /projects" })),
     }
 }
 
@@ -187,6 +205,8 @@ struct Tab {
     to_bottom: bool,
     /// Pressed by the self-test script, as if Send had been clicked.
     press_send: bool,
+    /// Stop was clicked for this turn: clicking it again force-stops.
+    stop_asked: bool,
     /// Provider -> fingerprint of the key this project's agent was given.
     applied: BTreeMap<String, String>,
     /// The shared keys have been compared with this project's agent.
@@ -529,6 +549,7 @@ impl Tab {
             below: 108.0,
             to_bottom: true,
             press_send: false,
+            stop_asked: false,
             applied: saved["applied"].as_object().map(|o| o.iter().filter_map(|(k, v)| Some((k.clone(), v.as_str()?.to_string()))).collect()).unwrap_or_default(),
             reconciled: false,
             prefs,
@@ -788,6 +809,23 @@ impl App {
         });
     }
 
+    /// Kills and restarts one project's agent; its new server closes the
+    /// stuck chat's turn as stopped instead of resuming it.
+    fn force_stop(&mut self, id: &str, session: &str) {
+        if let Some(tab) = self.tabs.remove(id) {
+            tab.shared.stop.store(true, Ordering::SeqCst);
+        }
+        self.busy.insert(id.to_string());
+        let (manager, tx, ctx, id, session) = (self.manager.clone(), self.tx.clone(), self.ctx.clone(), id.to_string(), session.to_string());
+        std::thread::spawn(move || {
+            let mut m = manager.lock().unwrap();
+            let result = m.force_stop(&id, &session).map(|()| "Force-stopped: the agent was restarted, and that turn won't start again by itself. Send a message to carry on.".to_string()).map_err(|e| format!("Could not force-stop: {e}"));
+            let _ = tx.send(Msg::Projects(m.list().unwrap_or_default()));
+            let _ = tx.send(Msg::Done { id, result });
+            ctx.request_repaint();
+        });
+    }
+
     /// Locks everything and asks for the passphrase again.
     fn lock_app(&mut self) {
         let (manager, tx, ctx) = (self.manager.clone(), self.tx.clone(), self.ctx.clone());
@@ -1035,6 +1073,7 @@ impl App {
                         tab.notice = text;
                     }
                 }
+                Msg::ForceStop { id, session } => self.force_stop(&id, &session),
             }
         }
     }
@@ -1768,6 +1807,9 @@ impl App {
                 // single round button on the right that sends, or stops the
                 // agent while it is working. Enter sends, Shift+Enter is a new line.
                 let working = tab.working();
+                if !working {
+                    tab.stop_asked = false;
+                }
                 let ready = !tab.composer.trim().is_empty() || !tab.attachments.is_empty();
                 let sent = egui::Frame::new()
                     .fill(ui.visuals().extreme_bg_color)
@@ -1837,9 +1879,19 @@ impl App {
                             }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 if working && !ready {
-                                    if round_button(ui, Icon::Stop, true).on_hover_text("Stop the agent").clicked() {
-                                        let (client, session) = (tab.client.clone(), tab.session());
-                                        request(&tx, &ctx, &id, move || client.interrupt(&session));
+                                    let hint = if tab.stop_asked { "Force stop: restart the agent and end this turn" } else { "Stop the agent (click again to force it)" };
+                                    if round_button(ui, Icon::Stop, true).on_hover_text(hint).clicked() {
+                                        let session = tab.session();
+                                        if tab.stop_asked {
+                                            let _ = tx.send(Msg::ForceStop { id: id.clone(), session });
+                                        } else {
+                                            tab.stop_asked = true;
+                                            let client = tab.client.clone();
+                                            request(&tx, &ctx, &id, move || client.interrupt(&session));
+                                        }
+                                    }
+                                    if tab.stop_asked {
+                                        ui.label(RichText::new("Stopping… click Stop again to force it").small().color(ui.visuals().weak_text_color()));
                                     }
                                 } else {
                                     send |= round_button(ui, Icon::Send, ready).on_hover_text(if working { "Send (Enter): the agent reads it after its current step" } else { "Send (Enter)" }).clicked();

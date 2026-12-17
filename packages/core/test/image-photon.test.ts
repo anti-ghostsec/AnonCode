@@ -103,6 +103,24 @@ describe("Image.Photon", () => {
     }),
   )
 
+  it.live("an image the worker never answers for is undecodable, and the next request gets a fresh worker", () =>
+    Effect.gen(function* () {
+      const spawned = yield* Ref.make(0)
+      const normalize = Photon.makeWith(
+        counted(spawned, (count) =>
+          count === 0 ? new URL("./fixture/photon-silent-worker.ts", import.meta.url) : undefined,
+        ),
+        10_000,
+        "3 seconds",
+      )
+      const stuck = yield* normalize("fixture.png", content, limits).pipe(Effect.flip)
+      expect(stuck._tag).toBe("Image.DecodeError")
+      expect(digest(yield* normalize("fixture.png", content, limits))).toEqual(expected)
+      expect(yield* Ref.get(spawned)).toBe(2)
+    }),
+    15_000,
+  )
+
   it.live("fails only the request a crash interrupts, then runs the queue on a fresh worker", () =>
     Effect.gen(function* () {
       const spawned = yield* Ref.make(0)
@@ -116,7 +134,9 @@ describe("Image.Photon", () => {
         () => normalize("fixture.png", content, limits).pipe(Effect.exit),
         { concurrency: "unbounded" },
       )
-      expect(Exit.hasDies(exits[0]!)).toBe(true)
+      // The crashed request is reported as an undecodable image, not a defect that ends the turn.
+      expect(Exit.isFailure(exits[0]!) && Exit.hasDies(exits[0]!)).toBe(false)
+      expect(Exit.isFailure(exits[0]!)).toBe(true)
       for (const exit of exits.slice(1)) expect(Exit.isSuccess(exit) && digest(exit.value)).toEqual(expected)
       expect(yield* Ref.get(spawned)).toBe(2)
     }),

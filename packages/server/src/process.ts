@@ -110,7 +110,10 @@ export const start = Effect.fn("ServerProcess.start")(function* <E, R>(
       ).pipe(Layer.provideMerge(NodeHttpServer.layerHttpServices)),
       applicationScope,
     )
-    if (lifecycle) {
+    // AnonCode runs a plain `serve` per project, alone on that project's database (the app stops
+    // any earlier server before starting one), so the sweep is safe there and is what closes or
+    // resumes a turn that a restart cut off.
+    if (lifecycle || process.env.ANONCODE_SOLE_SERVER === "1") {
       yield* installRestartContinuity(Context.get(context, SessionRestart.Service)).pipe(
         Effect.provideService(Scope.Scope, applicationScope),
       )
