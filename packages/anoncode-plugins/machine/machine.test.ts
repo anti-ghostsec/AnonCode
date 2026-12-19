@@ -64,3 +64,8 @@ test("measuring the real machine works", () => {
   expect(s.cores).toBeGreaterThan(0)
   expect(s.memory!.total).toBeGreaterThan(0)
 })
+
+test("names the person's Downloads folder when it is shared", () => {
+  expect(describe(snap({ downloads: "/home/agent/Downloads" }), [])).toContain("The person's own Downloads folder is /home/agent/Downloads")
+  expect(describe(snap(), [])).not.toContain("The person's own Downloads")
+})

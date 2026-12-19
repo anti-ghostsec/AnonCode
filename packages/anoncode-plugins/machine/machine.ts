@@ -22,6 +22,8 @@ export type Snapshot = {
   tor: boolean
   /** A WireGuard folder exists, so a VPN is set up here even if none is up. */
   vpnSetUp: boolean
+  /** The person's own Downloads folder, as the agent sees it, when AnonCode shares it. */
+  downloads?: string
 }
 
 const VPN_NAME = /^(wg|tun|tap|ppp|ipsec|proton|pvpn|nordlynx|nordtun|mullvad|tailscale|zt|utun|vpn)/i
@@ -44,11 +46,12 @@ export function torListening(table: string) {
 
 export function measure(work: string): Snapshot {
   const home = homedir()
+  const downloads = process.env.ANONCODE_DOWNLOADS || undefined
   const wanted: [string, string][] = [
     ["temp folder", process.env.TMPDIR || tmpdir()],
     ["project", work],
     ["home", home],
-    ["Downloads", join(home, "Downloads")],
+    ["Downloads", downloads ?? join(home, "Downloads")],
   ]
   const places: Place[] = []
   for (const [label, path] of wanted) {
@@ -70,7 +73,7 @@ export function measure(work: string): Snapshot {
       tor ||= torListening(readFileSync(file, "utf8"))
     } catch {}
   }
-  return { places, memory, cores: availableParallelism(), vpn: vpnInterfaces(networkInterfaces()), tor, vpnSetUp: existsSync("/etc/wireguard") }
+  return { places, memory, cores: availableParallelism(), vpn: vpnInterfaces(networkInterfaces()), tor, vpnSetUp: existsSync("/etc/wireguard"), downloads }
 }
 
 export function size(bytes: number) {
@@ -99,6 +102,10 @@ export function describe(snap: Snapshot, seen: string[]) {
   else if (snap.vpnSetUp) lines.push("- VPN: a WireGuard VPN is set up here but none is up. Before signing in to or connecting to an outside service, ask whether that is intended.")
   else lines.push("- VPN: none up")
   if (snap.tor) lines.push("- Tor: listening on this machine")
+  if (snap.downloads)
+    lines.push(
+      `- The person's own Downloads folder is ${snap.downloads}. When they ask you to download or save something for them and name no folder, put it there; don't look for another one.`,
+    )
   lines.push("Before a download, unpack, build or copy, compare its size with the free space of every folder it passes through, the temp folder included; if it won't fit, take a route that does (write straight to the destination, or set TMPDIR) or say so before starting.")
   return lines.join("\n")
 }

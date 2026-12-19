@@ -161,6 +161,9 @@ pub struct Settings {
     pub tool_cache: bool,
     /// Lock AnonCode after this many minutes with no input (0: never).
     pub auto_lock_minutes: u32,
+    /// The person's own Downloads folder is the agent's ~/Downloads, so
+    /// what it downloads lands where the person looks for it.
+    pub share_downloads: bool,
     /// How much old tool output a chat keeps in what the model is sent.
     pub context_mode: ContextMode,
     /// Lessons kept from finished loops: not kept, kept but not sent, or sent.
@@ -187,6 +190,7 @@ impl Default for Settings {
             focus_rollouts: 3,
             tool_cache: true,
             auto_lock_minutes: 0,
+            share_downloads: true,
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,
             disabled_plugins: Vec::new(),
@@ -213,6 +217,7 @@ impl Settings {
         let mut hasher = std::collections::hash_map::DefaultHasher::new();
         self.disabled_plugins.hash(&mut hasher);
         self.instructions.hash(&mut hasher);
+        self.share_downloads.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -555,6 +560,9 @@ impl Manager {
         } else {
             (self.cfg.root.clone(), paths.work.clone(), paths.home.clone(), exe.clone())
         };
+        // The person's Downloads folder, and where the agent finds it.
+        let downloads = if settings.share_downloads { user_downloads(&home_dir) } else { None };
+        let agent_downloads = downloads.as_ref().map(|d| if sandboxed { home.join("Downloads") } else { d.clone() });
         let tools: Vec<&str> = TOOLCHAINS.iter().copied().filter(|t| home_dir.join(t).exists()).collect();
         let mut path: Vec<String> = Vec::new();
         // A release has its own Bun in bin/, first so it's the one used.
@@ -661,6 +669,10 @@ impl Manager {
             ("ANONCODE_WORK".into(), work.to_string_lossy().into_owned()),
             ("ANONCODE_BIN".into(), bin.to_string_lossy().into_owned()),
         ];
+        if let Some(d) = &agent_downloads {
+            env.push(("XDG_DOWNLOAD_DIR".into(), d.to_string_lossy().into_owned()));
+            env.push(("ANONCODE_DOWNLOADS".into(), d.to_string_lossy().into_owned()));
+        }
         // Build caches: on disk and sealed with the project when kept,
         // otherwise in RAM with the agent's data and gone when it locks.
         let cache_dir = match (settings.tool_cache, sandboxed) {
@@ -770,6 +782,13 @@ impl Manager {
                 add(&["--bind", &c, SANDBOX_CACHE]);
             }
             add(&["--bind", &h, SANDBOX_HOME, "--bind", &w, SANDBOX_WORK, "--chdir", &format!("{SANDBOX_CODE}/packages/cli")]);
+            if let Some(d) = &downloads {
+                // Files saved to the sandbox's own Downloads before it was
+                // shared would be hidden under the mount: they move aside.
+                set_aside_downloads(&paths.home)?;
+                let d = d.to_string_lossy().into_owned();
+                add(&["--bind", &d, &format!("{SANDBOX_HOME}/Downloads")]);
+            }
             // --die-with-parent fires when the thread that started bwrap ends,
             // so servers are started from one thread that lives as long as the
             // app (see `spawn_lasting`): a killed or crashed app takes its
@@ -1038,6 +1057,52 @@ fn kill_stale(run: &Path) {
     let _ = pid;
 }
 
+/// The person's Downloads folder: `XDG_DOWNLOAD_DIR` from
+/// `~/.config/user-dirs.dirs`, else `~/Downloads`, when it is a folder
+/// and not the home folder itself.
+fn user_downloads(home: &Path) -> Option<PathBuf> {
+    if home.as_os_str().is_empty() {
+        return None;
+    }
+    let named = fs::read_to_string(home.join(".config/user-dirs.dirs")).ok().and_then(|text| {
+        text.lines().find_map(|line| {
+            let value = line.trim().strip_prefix("XDG_DOWNLOAD_DIR=")?.trim().trim_matches('"');
+            if let Some(rest) = value.strip_prefix("$HOME") {
+                Some(home.join(rest.trim_start_matches('/')))
+            } else if value.starts_with('/') {
+                Some(PathBuf::from(value))
+            } else {
+                None
+            }
+        })
+    });
+    let dir = named.unwrap_or_else(|| home.join("Downloads"));
+    (dir.is_dir() && dir != home).then_some(dir)
+}
+
+/// Renames the agent home's own `Downloads` to `Downloads-earlier` (or
+/// `Downloads-earlier-2`, ...) when it holds anything, before the person's
+/// folder is mounted over it.
+fn set_aside_downloads(agent_home: &Path) -> std::io::Result<()> {
+    let own = agent_home.join("Downloads");
+    let meta = match fs::symlink_metadata(&own) {
+        Ok(m) => m,
+        Err(_) => return Ok(()),
+    };
+    if meta.is_dir() && fs::read_dir(&own)?.next().is_none() {
+        return Ok(());
+    }
+    let mut n = 1;
+    loop {
+        let name = if n == 1 { "Downloads-earlier".to_string() } else { format!("Downloads-earlier-{n}") };
+        let to = agent_home.join(name);
+        if fs::symlink_metadata(&to).is_err() {
+            return fs::rename(&own, &to);
+        }
+        n += 1;
+    }
+}
+
 fn tail(path: &Path) -> String {
     let Ok(mut f) = fs::File::open(path) else { return String::new() };
     let len = f.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1106,4 +1171,48 @@ fn copy_tree(from: &Path, to: &Path) -> Result<usize> {
         }
     }
     Ok(n)
+}
+
+#[cfg(test)]
+mod downloads_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anoncode-dl-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn finds_the_downloads_folder_from_user_dirs_or_the_default() {
+        let home = tmp("find");
+        assert_eq!(user_downloads(&home), None, "no folder, nothing shared");
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        assert_eq!(user_downloads(&home), Some(home.join("Downloads")));
+        fs::create_dir_all(home.join(".config")).unwrap();
+        fs::create_dir_all(home.join("Téléchargements")).unwrap();
+        fs::write(home.join(".config/user-dirs.dirs"), "# set by xdg-user-dirs\nXDG_DOWNLOAD_DIR=\"$HOME/Téléchargements\"\n").unwrap();
+        assert_eq!(user_downloads(&home), Some(home.join("Téléchargements")));
+        fs::write(home.join(".config/user-dirs.dirs"), "XDG_DOWNLOAD_DIR=\"$HOME/\"\n").unwrap();
+        assert_eq!(user_downloads(&home), None, "the home folder itself is never shared");
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn earlier_downloads_are_moved_aside_not_hidden() {
+        let home = tmp("aside");
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        set_aside_downloads(&home).unwrap();
+        assert!(home.join("Downloads").is_dir(), "an empty folder stays");
+        fs::write(home.join("Downloads/cartoon.mp4"), "x").unwrap();
+        set_aside_downloads(&home).unwrap();
+        assert!(home.join("Downloads-earlier/cartoon.mp4").is_file());
+        assert!(!home.join("Downloads").exists());
+        fs::create_dir_all(home.join("Downloads")).unwrap();
+        fs::write(home.join("Downloads/second"), "x").unwrap();
+        set_aside_downloads(&home).unwrap();
+        assert!(home.join("Downloads-earlier-2/second").is_file());
+        let _ = fs::remove_dir_all(&home);
+    }
 }

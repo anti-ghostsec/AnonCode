@@ -14,7 +14,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 
 - Projects as tabs; locking one seals it and stops its agent
 - AES-256-GCM vaults with an Argon2id key, wiped from memory on lock
-- The agent runs in a bubblewrap sandbox and sees only its project
+- The agent runs in a bubblewrap sandbox and sees only its project and your Downloads folder
 - Nothing goes to opencode's servers, and web access is off unless you allow it
 - **Loop…** has a reviewer check each turn against your request and keep the agent going
 - FOCUS leaves old parts of a long chat out of what the model sees, without summarising

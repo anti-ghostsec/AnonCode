@@ -1468,6 +1468,8 @@ impl App {
                     self.settings.instructions = None;
                 }
             });
+            ui.checkbox(&mut self.settings.share_downloads, "Let the agent use my Downloads folder")
+                .on_hover_text("Your own Downloads folder is the agent's ~/Downloads, so what it downloads lands there. Off: the agent only sees its own folders, and downloads stay inside the project.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
                 .on_hover_text("cargo's registry, npm, bun, pip and Go caches and downloaded tools are kept on disk with each project and sealed when it locks, so big builds don't start from nothing each time. Off: they live in memory and are gone when the project locks.");
             if self.settings.agent_part() != before {
@@ -3035,6 +3037,7 @@ mod selftest {
                     ("draft", v) => app.settings.focus_draft = if v == "quick" { FocusDraft::Quick } else { FocusDraft::Model },
                     ("rollouts", v) => app.settings.focus_rollouts = v.parse().unwrap_or(3),
                     ("cache", v) => app.settings.tool_cache = v == "on",
+                    ("downloads", v) => app.settings.share_downloads = v == "on",
                     ("reopen", _) => app.reopen_all(),
                     _ => {}
                 }
