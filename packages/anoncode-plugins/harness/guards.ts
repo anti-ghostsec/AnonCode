@@ -32,8 +32,9 @@ export function cycle(recent: readonly { call: string; outcome: string }[], next
 export type State = {
   /** Failures in a row per (tool, input, error). A success on the same call clears it. */
   failures: { [signature: string]: { count: number; error: string } }
-  /** The last polling command (with its sleep taken out) and how many times in a row it ran. */
-  poll?: { command: string; count: number }
+  /** The last polling command (with its sleep taken out), how many times in a row it ran with the same result, and
+   * that result. */
+  poll?: { command: string; count: number; result?: string }
   /** The latest calls that ran and how each came out, oldest first, for the cycle check. */
   recent?: { call: string; outcome: string }[]
   /** Files read, by path: the version that was read, whether its one skip was used, which refetchable output it was
@@ -57,7 +58,7 @@ export function refusal(guards: State, tool: string, input: unknown) {
   // Polling is a cycle too, but its own message says what to do instead, so it is checked first.
   const command = pollingCommand(tool, input)
   if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
-    return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
+    return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row, and it gave the same answer each time. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
   const period = cycle(guards.recent ?? [], callSignature(tool, input))
   if (period)
     return period === 1
@@ -69,8 +70,12 @@ export function refusal(guards: State, tool: string, input: unknown) {
   return undefined
 }
 
-/** After a call: count it. */
-export function after(guards: State, tool: string, input: unknown, failed: boolean, error = ""): State {
+/**
+ * After a call: count it. `output` is what a call that worked returned: a check whose answer changes (a download at
+ * 10%, then 40%, then 80%) is making progress, so it is neither a cycle nor a stuck poll. Only the same answer again
+ * counts as a repeat.
+ */
+export function after(guards: State, tool: string, input: unknown, failed: boolean, error = "", output?: string): State {
   // A call this guard refused never ran: it says nothing new about the call.
   if (failed && error.startsWith("Refused:")) return guards
   const signature = callSignature(tool, input)
@@ -79,9 +84,11 @@ export function after(guards: State, tool: string, input: unknown, failed: boole
   if (failed && previous && previous.error === normalizeError(error)) failures[signature] = { count: previous.count + 1, error: previous.error }
   else if (failed) failures[signature] = { count: 1, error: normalizeError(error) }
   else delete failures[signature]
-  const recent = [...(guards.recent ?? []), { call: signature, outcome: failed ? normalizeError(error) : "ok" }].slice(-RECENT)
+  const outcome = failed ? normalizeError(error) : output === undefined ? "ok" : `ok ${digest(output)}`
+  const recent = [...(guards.recent ?? []), { call: signature, outcome }].slice(-RECENT)
   const command = pollingCommand(tool, input)
-  const poll = command ? { command, count: guards.poll?.command === command ? guards.poll.count + 1 : 1 } : tool === "shell" || tool === "bash" ? undefined : guards.poll
+  const same = guards.poll?.command === command && guards.poll?.result === outcome
+  const poll = command ? { command, count: same ? guards.poll!.count + 1 : 1, result: outcome } : tool === "shell" || tool === "bash" ? undefined : guards.poll
   return { ...guards, failures, poll, recent }
 }
 
@@ -166,6 +173,13 @@ export function normalizeError(error: string) {
 }
 
 /** JSON with sorted keys, so the same input always gives the same signature. */
+/** A short fingerprint of a result (FNV-1a), so the recent calls don't hold whole outputs. */
+function digest(text: string) {
+  let hash = 0x811c9dc5
+  for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 0x01000193)
+  return `${(hash >>> 0).toString(36)}:${text.length}`
+}
+
 function stable(value: unknown): string {
   if (Array.isArray(value)) return `[${value.map(stable).join(",")}]`
   if (value && typeof value === "object")

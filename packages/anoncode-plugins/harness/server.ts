@@ -117,7 +117,9 @@ export default Plugin.define({
       // A shell command that exits non-zero comes back "completed": for the guards it failed, with its output's tail
       // as the error, so the same build failing the same way is caught like any other repeated failure.
       const exited = failed ? undefined : shellFailure(event.tool, event.result.output)
-      session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited)
+      // What a call returned, so a check whose answer keeps changing (a download's progress) isn't taken for a loop.
+      const output = failed ? undefined : (text ?? stableText(event.result.output))
+      session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited, output)
       for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(folderOf(event.sessionID), file))
       if (!failed && Compact.REFETCHABLE.has(event.tool)) session.guards = Guards.refetchable(session.guards)
       if (event.tool === "read" && !failed) {
@@ -390,4 +392,13 @@ function lastUserText(messages: readonly { role: string; content: unknown }[]) {
   if (!user) return ""
   if (typeof user.content === "string") return user.content
   return (user.content as { type: string; text?: string }[]).flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n")
+}
+
+function stableText(value: unknown) {
+  if (typeof value === "string") return value
+  try {
+    return JSON.stringify(value) ?? ""
+  } catch {
+    return ""
+  }
 }

@@ -94,3 +94,17 @@ test("a polling loop gets the polling refusal, not the generic cycle one", () =>
   for (let i = 0; i < 3; i++) guards = Guards.after(guards, "shell", call, false)
   expect(Guards.refusal(guards, "shell", call)).toContain("Polling does not make it finish sooner")
 })
+
+test("checking a download whose progress changes is never refused; the same answer three times is", () => {
+  let guards = Guards.fresh()
+  const plain = { command: "ls -l ~/Downloads/cartoon.mp4.part" }
+  const polled = { command: "sleep 30 && du -h ~/Downloads/cartoon.mp4.part" }
+  for (let i = 1; i <= 8; i++) {
+    expect(Guards.refusal(guards, "shell", plain)).toBeUndefined()
+    guards = Guards.after(guards, "shell", plain, false, "", `-rw-r--r-- 1 agent agent ${i * 1000000} cartoon.mp4.part`)
+    expect(Guards.refusal(guards, "shell", polled)).toBeUndefined()
+    guards = Guards.after(guards, "shell", polled, false, "", `${i * 10}M\tcartoon.mp4.part`)
+  }
+  for (let i = 0; i < 3; i++) guards = Guards.after(guards, "shell", polled, false, "", "80M\tcartoon.mp4.part")
+  expect(Guards.refusal(guards, "shell", polled)).toContain("same answer each time")
+})
