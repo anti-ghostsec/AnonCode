@@ -191,6 +191,8 @@ struct Shared {
     wake: AtomicBool,
     /// The chat list changed.
     sessions_changed: AtomicBool,
+    /// The model list changed, as when a provider's own list arrives.
+    models_changed: AtomicBool,
     /// The event stream is connected, so the poller can wait longer.
     streaming: AtomicBool,
     session: Mutex<String>,
@@ -710,10 +712,10 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
         let refresh = shared.refresh.swap(false, Ordering::SeqCst);
         // The server fills in its provider list a moment after it starts,
         // so ask again until there is one.
-        // A provider's own model list arrives later still, so models are
-        // also asked for now and then.
+        // A provider's own model list arrives later still: the server tells
+        // when, and models are also asked for now and then.
         let asked = round == 0 || refresh || (!providers_known && round % 3 == 0);
-        if asked || round % 30 == 0 {
+        if shared.models_changed.swap(false, Ordering::SeqCst) || asked || round % 30 == 0 {
             if let Ok(list) = client.models() {
                 if changed("models", &list) || asked {
                     send(Msg::Models { id: id.clone(), list });
@@ -896,6 +898,10 @@ fn stream(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx:
                     shared.sessions_changed.store(true, Ordering::SeqCst);
                     shared.wake.store(true, Ordering::SeqCst);
                 }
+                "model.updated" | "provider.updated" => {
+                    shared.models_changed.store(true, Ordering::SeqCst);
+                    shared.wake.store(true, Ordering::SeqCst);
+                }
                 k if k.starts_with("permission.") || current => shared.wake.store(true, Ordering::SeqCst),
                 _ => {}
             }
@@ -922,6 +928,7 @@ impl Tab {
             refresh: AtomicBool::new(false),
             wake: AtomicBool::new(false),
             sessions_changed: AtomicBool::new(false),
+            models_changed: AtomicBool::new(false),
             streaming: AtomicBool::new(false),
             session: Mutex::new(text(&saved, "session")),
             tasks_open: AtomicBool::new(false),
@@ -4420,6 +4427,7 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
 /// provider PROVIDER ENVVAR   in Settings, save the API key held in $ENVVAR
 /// noprovider PROVIDER        in Settings, remove that provider's key
 /// model PROVIDER MODEL       wait for the model to be listed, then choose it
+/// listed PROVIDER MODEL      wait for the model to be listed, without asking for the list again
 /// attach PATH                attach a file to the next message
 /// fill TEXT                  put TEXT in the message box, not sent (\n: new line)
 /// say TEXT                   type TEXT and press Send
@@ -4765,6 +4773,10 @@ mod selftest {
                     }
                     None => false,
                 }
+            }
+            "listed" => {
+                let (provider, model) = rest.split_once(' ').unwrap_or((rest, ""));
+                app.tabs.get(&id).is_some_and(|t| t.models.iter().any(|m| m["providerID"] == provider && m["id"] == model))
             }
             "attach" => {
                 if let Some(tab) = app.tabs.get_mut(&id) {
