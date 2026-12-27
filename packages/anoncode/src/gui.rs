@@ -4123,6 +4123,11 @@ mod selftest {
             app.script.since = Instant::now();
             eprintln!("selftest: {}", if word == "create" || word == "unlock" { word } else { &line });
         }
+        // A step that hangs says what the window was showing, once.
+        static REPORTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(usize::MAX);
+        if app.script.since.elapsed() > Duration::from_secs(40) && REPORTED.swap(app.script.at, Ordering::SeqCst) != app.script.at {
+            eprintln!("selftest: stuck at {word}; login busy {}, error {:?}; new project busy {}, error {:?}", app.login_busy, app.login_error, app.new_busy, app.new_error);
+        }
         let id = app.selected.clone();
         let done = match word {
             "login" => {
