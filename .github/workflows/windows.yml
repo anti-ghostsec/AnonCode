@@ -18,7 +18,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
         with:
           path: |
             ~/.cargo/registry
@@ -34,14 +34,24 @@ jobs:
         if: '!cancelled()'
         working-directory: packages/anoncode
         run: |
+          cargo build --release --locked --features selftest
+          cp target/release/anoncode.exe "$RUNNER_TEMP/selftest.exe"
           cargo build --release --locked
-          cargo build --release --locked --features selftest --target-dir target/selftest
+
+      # Kept even when a later step fails, so the next run starts from it.
+      - uses: actions/cache/save@v4
+        if: '!cancelled()'
+        with:
+          path: |
+            ~/.cargo/registry
+            packages/anoncode/target
+          key: windows-${{ hashFiles('packages/anoncode/Cargo.lock') }}-${{ github.sha }}
 
       - name: Package
         if: '!cancelled()'
         run: |
           sh script/package-windows.sh "${GITHUB_SHA::7}" packages/anoncode/target/release/anoncode.exe
-          mkdir "$RUNNER_TEMP/try" && 7z x -bso0 AnonCode-*.zip -o"$RUNNER_TEMP/try"
+          7z x -bso0 AnonCode-*.zip -otry
 
       - uses: actions/upload-artifact@v4
         with:
@@ -53,18 +63,20 @@ jobs:
       - name: Plugin tests
         if: '!cancelled()'
         run: |
-          dir=$(echo "$RUNNER_TEMP"/try/*/)
-          cd "$dir" && ./bin/bun.exe install --frozen-lockfile --ignore-scripts && cd packages/anoncode-plugins && PATH="$dir/bin:$PATH" bash test.sh
+          cd try/*/
+          export PATH="$PWD/bin:$PATH"
+          bun install --frozen-lockfile --ignore-scripts
+          cd packages/anoncode-plugins && bash test.sh
 
       # The runner has no graphics card: Mesa draws the window in software. For this check only.
       - name: Drive the window
         if: '!cancelled()'
         run: |
-          dir=$(echo "$RUNNER_TEMP"/try/*/)
+          dir=$(echo try/*/)
           curl -fsSL -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
           echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c  mesa.7z" | sha256sum -c -
           7z e -bso0 mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll -o"$dir"
-          cp packages/anoncode/target/selftest/release/anoncode.exe "$dir/AnonCode.exe"
+          cp "$RUNNER_TEMP/selftest.exe" "$dir/AnonCode.exe"
           rm -rf "$dir/node_modules"
           "$dir/bin/bun.exe" packages/anoncode/script/window-check.ts "$dir/AnonCode.exe" window-check
 

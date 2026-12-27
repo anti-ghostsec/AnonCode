@@ -23,7 +23,8 @@ url="https://github.com/oven-sh/bun/releases/download/bun-v$bun_version"
 curl -fsSL -o "$stage/$zip" "$url/$zip"
 curl -fsSL -o "$stage/SHASUMS256.txt" "$url/SHASUMS256.txt"
 (cd "$stage" && grep " $zip\$" SHASUMS256.txt | tr -d '\r' | sha256sum -c -)
-unzip -q -j "$stage/$zip" '*/bun.exe' -d "$dir/bin"
+(cd "$dir/bin" && 7z e -y -bso0 "$(cygpath -w "$stage/$zip")" bun.exe -r)
+[ -f "$dir/bin/bun.exe" ]
 cp "$app" "$dir/AnonCode.exe"
 
 (cd "$stage" && 7z a -bso0 -tzip "$(cygpath -w "$out/$name.zip")" "$name")
