@@ -33,6 +33,10 @@ export const MOVE_AFTER_MS = fromEnv("ANONCODE_SHELL_MOVE_MS", DEFAULT_TIMEOUT_M
 // background too: it is most likely waiting for input that will never come.
 export const SILENT_MS = fromEnv("ANONCODE_SHELL_SILENT_MS", 60 * 1_000)
 const WATCH_EVERY_MS = Math.min(5 * 1_000, SILENT_MS / 4)
+// A background command that prints nothing for long is reported to the chat (which wakes it), then
+// again, then stopped: one that hangs forever can't sit there unseen. Output starts the count over.
+export const QUIET_NOTICE_MS = [fromEnv("ANONCODE_SHELL_QUIET_MS", 20 * 60_000), fromEnv("ANONCODE_SHELL_QUIET_MS", 20 * 60_000) * 3]
+export const QUIET_STOP_MS = fromEnv("ANONCODE_SHELL_QUIET_MS", 20 * 60_000) * 6
 
 const BACKGROUND_INSTRUCTION =
   "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
@@ -119,6 +123,15 @@ const movedResult = (why: "slow" | "silent", elapsed: number, shellID: string, p
   status: "running" as const,
 })
 
+const minutes = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / 1000)} seconds`)
+
+const quietNotice = (command: string, quiet: number, shellID: string, pid: number | undefined) =>
+  [
+    `Still running in the background, and it has printed nothing for ${minutes(quiet)}: \`${command.split("\n")[0]}\` (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}).`,
+    `If it is stuck (waiting for input it will never get, or a stalled network), stop it${pid ? ` with \`kill -- -${pid}\`` : ""} and do it another way. If it is working quietly, leave it.`,
+    `If it stays silent for ${minutes(QUIET_STOP_MS)} in all it is stopped for you.`,
+  ].join(" ")
+
 const backgroundResult = (shellID: string, file: string) => ({
   output: `Command moved to the background (shell ID: ${shellID}).\nOutput is streaming to: ${file}`,
   shellID,
@@ -203,6 +216,54 @@ export const Plugin = {
       Effect.forkIn(scope, { startImmediately: true }),
     )
 
+    // Watches a command running in the background for one that hangs: see QUIET_NOTICE_MS.
+    const watchQuiet = Effect.fn("ShellTool.watchQuiet")(
+      function* (sessionID: SessionSchema.ID, info: { id: Parameters<typeof shell.get>[0]; file: string; command: string; pid?: number }) {
+        const size = () => {
+          try {
+            return statSync(info.file).size
+          } catch {
+            return -1
+          }
+        }
+        const every = Math.min(30_000, Math.max(1_000, QUIET_NOTICE_MS[0] / 10))
+        let last = size()
+        let quietSince = Date.now()
+        let told = 0
+        while (true) {
+          yield* Effect.sleep(Duration.millis(every))
+          const current = yield* shell.get(info.id).pipe(Effect.option)
+          if (current._tag === "None" || current.value.status !== "running") return
+          const now = Date.now()
+          const bytes = size()
+          if (bytes !== last) {
+            last = bytes
+            quietSince = now
+            told = 0
+            continue
+          }
+          const quiet = now - quietSince
+          if (quiet >= QUIET_STOP_MS) {
+            // Ends it as a timeout: the usual notice of how it ended follows.
+            yield* shell.timeout(info.id, 1).pipe(Effect.ignore)
+            return
+          }
+          if (told < QUIET_NOTICE_MS.length && quiet >= QUIET_NOTICE_MS[told]) {
+            told++
+            yield* sessions
+              .synthetic({
+                sessionID,
+                description: info.command,
+                text: quietNotice(info.command, quiet, info.id, info.pid),
+                metadata: { source: "shell", shellID: info.id, state: "quiet" },
+              })
+              .pipe(Effect.ignore)
+          }
+        }
+      },
+      Effect.forkIn(scope, { startImmediately: true }),
+    )
+
     yield* ctx.tool
       .transform((editor) =>
         editor.add({
@@ -273,6 +334,7 @@ export const Plugin = {
               if (input.background === true) {
                 yield* jobs.background(job.id)
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                yield* watchQuiet(context.sessionID, info)
                 return backgroundResult(info.id, info.file)
               }
 
@@ -317,6 +379,7 @@ export const Plugin = {
                 yield* shell.timeout(info.id, 0)
                 finalTimeout = 0
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                yield* watchQuiet(context.sessionID, info)
                 if (moved) {
                   const total = Math.max(0, size())
                   const tail = yield* shell.output(info.id, { cursor: Math.max(0, total - 2_000) }).pipe(

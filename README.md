@@ -19,6 +19,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - After each turn a suggested next message waits grey in the message box; Tab puts it in
 - Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed above the message box
 - A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat
+- A chat that ends its turn to wait for something is watched: if the wake-up never comes, or it promised to carry on with nothing running, it gets a wake-up check, and the window shows what it is waiting for with a button to wake it now. A background command that prints nothing for 20 minutes is reported to the agent, again at an hour, and stopped at two
 - Misspelled words in the message box are underlined; right-click one to pick the spelling you meant
 - Nothing goes to opencode's servers, and web access is off unless you allow it
 - **Loop…** has a reviewer check each turn against your request and keep the agent going

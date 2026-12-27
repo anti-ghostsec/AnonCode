@@ -1,0 +1,44 @@
+import { expect, test } from "bun:test"
+import { Wake } from "./wake"
+
+const shell = (shellID: string, sessionID = "s1") => ({ kind: "shell" as const, sessionID, shellID, command: `bun test ${shellID}` })
+
+test("a promise to carry on later is recognised", () => {
+  for (const text of [
+    "I'll commit the pin and push once it finishes, so a red test can't slip through.",
+    "When the build is done I'll push.",
+    "I'll wait for it.",
+    "Waiting on the download; I'll be notified when it ends.",
+    "Once the tests pass, I'll open the PR.",
+  ])
+    expect(Wake.promises(text)).toBe(true)
+  for (const text of ["Done. The tests pass and it's pushed.", "Want me to push it?", "Once upon a time."])
+    expect(Wake.promises(text)).toBe(false)
+})
+
+test("a wake that never came after the work ended is reminded once", () => {
+  let watch = Wake.start(0, "s1", [shell("a"), shell("b"), shell("c", "child")], "I'll push once it finishes.")
+  expect(watch.pending.map((item) => item.key)).toEqual(["shell:a", "shell:b"])
+  watch = Wake.ended(watch, "shell:a", 1_000)
+  expect(Wake.due(watch, 1_000 + Wake.LOST_WAKE_MS)).toBeUndefined()
+  watch = Wake.ended(watch, "shell:b", 2_000)
+  expect(Wake.due(watch, 2_000 + Wake.LOST_WAKE_MS - 1)).toBeUndefined()
+  const due = Wake.due(watch, 2_000 + Wake.LOST_WAKE_MS)
+  expect(due?.kind).toBe("lost")
+  expect(due?.text).toContain("bun test a")
+  expect(Wake.due({ ...watch, sent: { lost: true } }, 10 * Wake.LOST_WAKE_MS)).toBeUndefined()
+})
+
+test("a promise with nothing running is reminded; a plain finished turn is not", () => {
+  const promised = Wake.start(0, "s1", [], "I'll push once it finishes.")
+  expect(Wake.due(promised, Wake.EMPTY_PROMISE_MS - 1)).toBeUndefined()
+  expect(Wake.due(promised, Wake.EMPTY_PROMISE_MS)?.kind).toBe("empty")
+  expect(Wake.due(Wake.start(0, "s1", [], "All done."), 10 * Wake.LONG_WAIT_MS)).toBeUndefined()
+})
+
+test("a long wait on running work gets one check-in", () => {
+  const watch = Wake.start(0, "s1", [shell("a")], "I'll wait for it.")
+  expect(Wake.due(watch, Wake.LONG_WAIT_MS - 1)).toBeUndefined()
+  expect(Wake.due(watch, Wake.LONG_WAIT_MS)?.kind).toBe("long")
+  expect(Wake.due({ ...watch, sent: { long: true } }, 3 * Wake.LONG_WAIT_MS)).toBeUndefined()
+})

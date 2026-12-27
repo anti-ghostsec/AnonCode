@@ -695,7 +695,7 @@ impl Manager {
         }
         env.extend(git_never_waits());
         // For testing how stuck commands are handled: shorter limits.
-        for name in ["ANONCODE_SHELL_MOVE_MS", "ANONCODE_SHELL_SILENT_MS"] {
+        for name in ["ANONCODE_SHELL_MOVE_MS", "ANONCODE_SHELL_SILENT_MS", "ANONCODE_SHELL_QUIET_MS"] {
             if let Ok(value) = std::env::var(name) {
                 env.push((name.into(), value));
             }

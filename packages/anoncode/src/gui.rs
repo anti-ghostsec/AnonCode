@@ -364,6 +364,22 @@ fn text(v: &Value, key: &str) -> String {
 /// was typed come first, then names that only contain it.
 /// The reply a suggestion is asked for: the chat's latest reply, once the
 /// turn has ended normally. None while the agent works or after a stop.
+/// The text of the agent's last reply.
+fn last_reply(messages: &[Value]) -> String {
+    let Some(reply) = messages.iter().rev().find(|m| m["type"] == "assistant") else { return String::new() };
+    reply["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n")
+}
+
+/// Whether a reply ends the turn to wait for something: "I'll push once it
+/// finishes". The same idea as the harness's wake-up watch, kept simple.
+fn promises_later(reply: &str) -> bool {
+    let reply = reply.to_lowercase().replace('’', "'");
+    let after = ["once ", "when ", "after ", "as soon as "];
+    let done = [" finishes", " is done", " is finished", " completes", " passes", " ends", " comes back", " is ready"];
+    let soon = reply.split(['.', '!', '?', '\n']).any(|sentence| after.iter().any(|a| sentence.contains(a)) && done.iter().any(|d| sentence.contains(d)));
+    soon || ["i'll wait", "i'll be notified", "i'll check back", "i'll get notified", "when i'm notified", "once i'm notified"].iter().any(|p| reply.contains(p))
+}
+
 fn suggestion_key(messages: &[Value]) -> Option<String> {
     let last = messages.last()?;
     if last["type"] != "idle" || matches!(last["outcome"].as_str(), Some("failed" | "interrupted")) {
@@ -2138,6 +2154,7 @@ impl App {
                 // Commands the chat shows running are killed from there; the
                 // ones it doesn't (moved to the background, or another chat's)
                 // are listed here, above the message box.
+                let below_top = ui.cursor().top();
                 let mut kill = ui.data_mut(|d| d.remove_temp::<String>(kill_id()));
                 let shown_in_chat: Vec<String> = tab
                     .messages
@@ -2147,10 +2164,29 @@ impl App {
                     .map(|p| p["state"]["input"]["command"].as_str().unwrap_or("").to_string())
                     .collect();
                 let others: Vec<RunningShell> = tab.shells.iter().filter(|s| !shown_in_chat.contains(&s.command)).cloned().collect();
+                // Idle and waiting: say what for, and offer to wake it by hand.
+                let idle = !tab.working() && !tab.messages.is_empty();
+                let promised = idle && others.is_empty() && suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages));
+                let mut wake_now = false;
+                if promised {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("The agent said it would carry on once something finishes, but nothing of its own is running, so nothing will wake it. It gets a wake-up check shortly.").small());
+                            wake_now = ui.small_button("Wake it now").clicked();
+                        });
+                    });
+                }
                 if !others.is_empty() {
                     ui.group(|ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(RichText::new("Running in the background").small().strong());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Running in the background").small().strong());
+                            if idle {
+                                ui.label(RichText::new("· the agent carries on when it ends").small().color(ui.visuals().weak_text_color()));
+                                wake_now |= ui.small_button("Wake it now").on_hover_text("Have the agent look at this now instead of waiting").clicked();
+                            }
+                        });
                         ScrollArea::vertical().id_salt("running").max_height(160.0).show(ui, |ui| {
                             for shell in &others {
                                 ui.push_id(&shell.id, |ui| {
@@ -2163,13 +2199,16 @@ impl App {
                     });
                     ctx.request_repaint_after(Duration::from_secs(1));
                 }
+                if wake_now && tab.composer.is_empty() {
+                    tab.composer = "Check on what you're waiting for (its output so far, or whether it has finished) and carry on. If it's stuck, stop it and tell me.".to_string();
+                    tab.press_send = true;
+                }
                 if let Some(shell) = kill {
                     tab.shells.retain(|s| s.id != shell);
                     let client = tab.client.clone();
                     request(&tx, &ctx, &id, move || client.kill_shell(&shell));
                     tab.shared.wake.store(true, Ordering::SeqCst);
                 }
-                let below_top = ui.cursor().top();
                 // Waiting for a yes or no. This chat's question first, then
                 // any other: a helper agent the chat started asks from a
                 // chat of its own, and this one waits until it is answered.
@@ -4091,6 +4130,15 @@ mod question_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
+
+    #[test]
+    fn a_reply_that_waits_for_something_is_recognised() {
+        assert!(promises_later("I'll commit the pin and push once it finishes, so a red test can't slip through."));
+        assert!(promises_later("When the build is done I'll push it."));
+        assert!(promises_later("I’ll wait for the download."));
+        assert!(!promises_later("Done: pushed, and the tests pass."));
+        assert!(!promises_later("When you have time, could you look? It finishes the setup."));
+    }
 
     fn chat(last: Value) -> Vec<Value> {
         vec![

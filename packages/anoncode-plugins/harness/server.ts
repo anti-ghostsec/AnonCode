@@ -11,6 +11,7 @@ import { Lessons } from "./lessons"
 import { RepoMap } from "./repomap"
 import { TaskRecord } from "./record"
 import { Turns } from "./turns"
+import { Wake } from "./wake"
 
 /**
  * The harness: what keeps a long run on track, around the agent rather than inside it. See HARNESS.md for where each
@@ -188,14 +189,32 @@ export default Plugin.define({
       return Compact.autoMode(model.providerID, undefined, windows.get(key))
     }
 
+    // Chats gone idle, watched until something starts them again (see wake.ts).
+    const watches = new Map<string, Wake.Watch>()
+    const ended = (workKey: string) => {
+      for (const [sessionID, watch] of watches) watches.set(sessionID, Wake.ended(watch, workKey, Date.now()))
+    }
+    const tick = setInterval(() => {
+      for (const [sessionID, watch] of watches) {
+        const due = Wake.due(watch, Date.now())
+        if (!due) continue
+        watches.set(sessionID, { ...watch, sent: { ...watch.sent, [due.kind]: true } })
+        void ctx.session
+          .synthetic({ sessionID, text: due.text, description: "Wake-up check", metadata: { source: "harness" } })
+          .catch((error) => console.warn("[anoncode-harness] wake-up check failed", error))
+      }
+    }, 5_000)
+
     // Stop checks, when no loop runs: a turn that ended thinking-only, silent after work, or with open todos or goals.
     await ctx.session.hook("experimental.idle", async (event) => {
       // The turn ended: the files it was editing are free for the other agents.
       Leases.release(Bridge.leases(), event.sessionID)
       if (Bridge.loopActive(event.sessionID)) return
+      const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
+      // The wake-up watch: reminded if it waits for something that never wakes it.
+      watches.set(event.sessionID, Wake.start(Date.now(), event.sessionID, event.background as readonly Wake.Background[], lastReply(messages)))
       if (event.background.some((work) => work.sessionID === event.sessionID)) return
       const session = await load(event.sessionID)
-      const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
       const turn = Turns.currentTurn(messages)
       if (!turn.userID) return
       if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false, refused: false }
@@ -323,7 +342,33 @@ export default Plugin.define({
 
     const controller = new AbortController()
     void (async () => {
-      for await (const event of ctx.event.subscribe({ types: ["session.deleted"], signal: controller.signal })) {
+      for await (const event of ctx.event.subscribe({
+        types: [
+          "session.deleted",
+          "session.execution.started",
+          "session.step.started",
+          "session.execution.interrupted",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "shell.exited",
+        ],
+        signal: controller.signal,
+      })) {
+        if (event.type === "shell.exited") {
+          ended(`shell:${event.data.id}`)
+          continue
+        }
+        // Started again (woken, a message, a reminder) or stopped by the person: the watch is over.
+        if (event.type === "session.execution.started" || event.type === "session.step.started" || event.type === "session.execution.interrupted") {
+          watches.delete(event.data.sessionID)
+          continue
+        }
+        // A helper agent's chat finished: its parent's wait on it is over.
+        if (event.type === "session.execution.succeeded" || event.type === "session.execution.failed") {
+          ended(`subagent:${event.data.sessionID}`)
+          continue
+        }
+        watches.delete(event.data.sessionID)
         sessions.delete(event.data.sessionID)
         Leases.release(Bridge.leases(), event.data.sessionID)
         Bridge.forgetSession(event.data.sessionID)
@@ -335,6 +380,7 @@ export default Plugin.define({
     })
     return () => {
       controller.abort()
+      clearInterval(tick)
       stopLessons()
     }
   },
@@ -401,4 +447,11 @@ function stableText(value: unknown) {
   } catch {
     return ""
   }
+}
+
+/** The text of the last reply, to see whether it promises to carry on later. */
+function lastReply(messages: readonly Turns.TurnMessage[]) {
+  const reply = messages.findLast((message) => message.type === "assistant")
+  if (!reply) return ""
+  return reply.text ?? (reply.content ?? []).flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n")
 }

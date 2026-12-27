@@ -70,6 +70,13 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   made again and again, edit-then-run with the same edit) is refused the fourth time round.
   A shell command with a login token or key written into it (`gho_…`, `ghp_…`, `sk-…`, `…TOKEN=` set to
   a literal) is refused, since commands show in the chat and the process list.
+- **Wake-up watch.** When a chat goes idle the harness notes what of its own is still running in the
+  background and whether its last reply promises to carry on later. It sends one "Wake-up check" when
+  that work has ended but the chat wasn't woken within 45 seconds (a wake-up can be lost, for example
+  across a restart), when the reply promised to carry on but nothing of its own is running (after 20
+  seconds), and after 30 minutes of waiting on work that is still running. Anything that starts the
+  chat again ends the watch. Separately, the shell tool reports a background command that has printed
+  nothing for 20 minutes, again at 60, and stops it at 120; new output starts the count over.
   Killing processes by a name the agent runs under (`pkill bun`, `killall node`) is refused,
   since it would end the session. A file read again unchanged is answered with a one-line
   notice once. Three refused calls in a row stop the turn; a loop then pauses with that reason.
