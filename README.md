@@ -16,7 +16,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - AES-256-GCM vaults with an Argon2id key, wiped from memory on lock
 - The agent runs in a bubblewrap sandbox and sees only its project and your Downloads folder
 - Questions from the agent show their options to click, with a box for your own answer
-- After each turn a suggested next message waits grey in the message box; Tab puts it in
+- After each turn a suggested next message waits grey in the message box; Tab, Down or Right puts it in. Typing always lands in the message box when no other field is selected
 - Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed at the top of the chat
 - Write while a command is running and the command moves to the background, so the agent reads your message within seconds
 - Above the chat: credits left at the provider (Venice, DeepSeek, OpenRouter) and what this chat has cost, helper agents included

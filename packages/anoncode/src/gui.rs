@@ -2429,7 +2429,7 @@ impl App {
                 }
                 // When a turn has ended, the model is asked once for the
                 // message the person is likely to send next. It shows grey in
-                // the empty box, and Tab puts it in.
+                // the empty box, and Tab, Down or Right puts it in.
                 match suggestion_key(&tab.messages).filter(|_| suggest_on && tab.forms.is_empty() && tab.permissions.is_empty()) {
                     Some(key) if tab.suggested_for != key => {
                         tab.suggested_for = key.clone();
@@ -2487,10 +2487,13 @@ impl App {
                         if tab.command_closed.as_ref().is_some_and(|t| *t != tab.composer) {
                             tab.command_closed = None;
                         }
-                        // The box's id from the last frame: the menu and its keys
-                        // only work while the box has the focus.
+                        // Its own name, not its place in the window: that changes when something above it comes or
+                        // goes (a background command ending), and the box would lose the cursor.
                         let box_id = egui::Id::unique(("composer-box", &id));
-                        let focused = ui.data(|d| d.get_temp::<egui::Id>(box_id)).is_some_and(|e| ui.memory(|m| m.has_focus(e)));
+                        if stray_typing(ui.ctx()) {
+                            ui.memory_mut(|m| m.request_focus(box_id));
+                        }
+                        let focused = ui.memory(|m| m.has_focus(box_id));
                         let menu = focused && !matches.is_empty() && tab.command_closed.is_none();
                         let mut fill = None;
                         let mut moved = false;
@@ -2522,12 +2525,12 @@ impl App {
                         } else {
                             tab.command_pick = 0;
                         }
-                        let take_suggestion = focused && !menu && tab.composer.is_empty() && !tab.suggestion.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
+                        let take_suggestion = focused && !menu && tab.composer.is_empty() && !tab.suggestion.is_empty()
+                            // It looks like text to move in, so the arrows that would do that take it as well.
+                            && ui.input_mut(|i| [Key::Tab, Key::ArrowDown, Key::ArrowRight].into_iter().any(|k| i.consume_key(egui::Modifiers::NONE, k)));
                         let follow = egui::Id::unique(("composer-follow", &id));
                         // Spellcheck: the word the cursor ends is being typed, so it isn't marked yet.
-                        let cursor_byte = ui
-                            .data(|d| d.get_temp::<egui::Id>(box_id))
-                            .and_then(|e| egui::text_edit::TextEditState::load(ui.ctx(), e))
+                        let cursor_byte = egui::text_edit::TextEditState::load(ui.ctx(), box_id)
                             .and_then(|state| state.cursor.char_range())
                             .map(|r| tab.composer.char_indices().nth(r.primary.index.0).map_or(tab.composer.len(), |(i, _)| i));
                         let mut spell_layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| spell_layout(ui, buf.as_str(), wrap_width, cursor_byte);
@@ -2541,6 +2544,7 @@ impl App {
                             .show(ui, |ui| {
                                 let hint = if tab.composer.is_empty() && !tab.suggestion.is_empty() { tab.suggestion.clone() } else { "Ask anything. Type / for commands.".to_string() };
                                 let mut builder = TextEdit::multiline(&mut tab.composer)
+                                    .id(box_id)
                                     .hint_text(hint)
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
@@ -2574,7 +2578,6 @@ impl App {
                             // Saved with the settings once the chat is drawn.
                             ui.data_mut(|d| d.insert_temp(egui::Id::unique("anoncode-added-word"), word));
                         }
-                        ui.data_mut(|d| d.insert_temp(box_id, edit.id));
                         // While the menu is open (judged on the text as it is now,
                         // for the next key), Tab and Escape are its keys instead of
                         // moving focus or leaving the box.
@@ -3409,6 +3412,20 @@ fn focus_once(response: &egui::Response) {
     if response.ctx.memory(|m| m.focused().is_none()) {
         response.request_focus();
     }
+}
+
+/// Something was typed or pasted while no text field had the cursor: after a click on the chat, say. It belongs in the
+/// message box rather than nowhere.
+fn stray_typing(ctx: &egui::Context) -> bool {
+    let holder = ctx.memory(|m| m.focused());
+    if holder.is_some_and(|id| egui::text_edit::TextEditState::load(ctx, id).is_some()) {
+        return false;
+    }
+    // Something shown over the chat has the keys.
+    let covered = ctx.memory(|m| m.top_modal_layer().is_some()) || egui::Popup::is_any_open(ctx) || ctx.data(|d| d.get_temp::<egui::TextureHandle>(viewer_id())).is_some();
+    // Space presses a button that has the focus.
+    let typed = |t: &str| !t.is_empty() && (holder.is_none() || t != " ");
+    !covered && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(t) | egui::Event::Paste(t) if typed(t))))
 }
 
 /// Ctrl+A was pressed this frame.
@@ -4457,6 +4474,32 @@ mod selftest {
 mod slim_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn typing_with_no_field_chosen_is_caught() {
+        let ctx = egui::Context::default();
+        let field = egui::Id::unique("field");
+        let mut words = String::new();
+        let mut frame = |typed: &str, focus: Option<egui::Id>| {
+            let events = if typed.is_empty() { Vec::new() } else { vec![egui::Event::Text(typed.into())] };
+            let mut caught = false;
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                caught = stray_typing(ui.ctx());
+                ui.add(TextEdit::singleline(&mut words).id(field));
+                if let Some(id) = focus {
+                    ui.memory_mut(|m| m.request_focus(id));
+                }
+            });
+            out.textures_delta.clear();
+            caught
+        };
+        assert!(!frame("", None));
+        assert!(frame("a", None), "nothing has the cursor");
+        frame("", Some(field));
+        frame("", None);
+        assert!(!frame("b", None), "a field has it already");
+        assert_eq!(words, "b");
+    }
 
     #[test]
     fn an_expanded_picture_zooms_at_the_pointer_and_stays_in_view() {
