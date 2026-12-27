@@ -709,10 +709,17 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
         let refresh = shared.refresh.swap(false, Ordering::SeqCst);
         // The server fills in its provider list a moment after it starts,
         // so ask again until there is one.
-        if round == 0 || refresh || (!providers_known && round % 3 == 0) {
+        // A provider's own model list arrives later still, so models are
+        // also asked for now and then.
+        let asked = round == 0 || refresh || (!providers_known && round % 3 == 0);
+        if asked || round % 30 == 0 {
             if let Ok(list) = client.models() {
-                send(Msg::Models { id: id.clone(), list });
+                if changed("models", &list) || asked {
+                    send(Msg::Models { id: id.clone(), list });
+                }
             }
+        }
+        if asked {
             if let Ok(list) = client.integrations() {
                 providers_known = !list.is_empty();
                 send(Msg::Integrations { id: id.clone(), list });
@@ -2194,17 +2201,10 @@ impl App {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), Layout::top_down(Align::Min), |ui| {
                 // Model, providers, loop.
                 ui.horizontal(|ui| {
-                    let shown = tab.model.as_ref().map(|(p, m)| format!("{p} / {m}{}", model_size(p, m))).unwrap_or_else(|| if tab.models.is_empty() { "No model: add a provider key in Settings".into() } else { "Choose a model".into() });
                     let before = tab.model.clone();
-                    egui::ComboBox::from_id_salt("model").selected_text(clip(&shown, 46)).width(300.0).height(420.0).show_ui(ui, |ui| {
-                        for m in &tab.models {
-                            let pair = (text(m, "providerID"), text(m, "id"));
-                            let label = format!("{} / {}{}", pair.0, m["name"].as_str().unwrap_or(&pair.1), model_size(&pair.0, &pair.1));
-                            if ui.selectable_label(tab.model.as_ref() == Some(&pair), label).clicked() {
-                                tab.model = Some(pair);
-                            }
-                        }
-                    });
+                    if let Some(pair) = model_picker(ui, &tab.models, tab.model.as_ref()) {
+                        tab.model = Some(pair);
+                    }
                     if tab.model != before {
                         picked = tab.model.clone();
                         tab.save_prefs();
@@ -3059,6 +3059,90 @@ fn model_size(provider: &str, model: &str) -> &'static str {
         ("venice", "gemma-4-uncensored") => " (26B MoE)",
         _ => "",
     }
+}
+
+/// How a model is listed: its provider, its name, and its size if known.
+fn model_label(model: &Value) -> String {
+    let (provider, id) = (text(model, "providerID"), text(model, "id"));
+    format!("{provider} / {}{}", model["name"].as_str().unwrap_or(&id), model_size(&provider, &id))
+}
+
+/// Whether a model has every word of a search in its label or id.
+fn model_matches(model: &Value, search: &str) -> bool {
+    let all = format!("{} {}", model_label(model), text(model, "id")).to_lowercase();
+    search.to_lowercase().split_whitespace().all(|word| all.contains(word))
+}
+
+/// What to know before choosing a model: its price in dollars per million
+/// tokens, and whether it can't use tools (so can't edit files or run
+/// commands). A price that is unknown or zero is left out.
+fn model_note(model: &Value) -> String {
+    let dollars = |v: f64| {
+        let short = format!("{v:.3}");
+        format!("${}", short.strip_suffix('0').unwrap_or(&short))
+    };
+    let price = &model["cost"][0];
+    let (input, output) = (price["input"].as_f64().unwrap_or(0.0), price["output"].as_f64().unwrap_or(0.0));
+    let mut notes = Vec::new();
+    if model["capabilities"]["tools"] == false {
+        notes.push("no tools".to_string());
+    }
+    if input + output > 0.0 {
+        notes.push(format!("{} in, {} out", dollars(input), dollars(output)));
+    }
+    notes.join("  ")
+}
+
+/// The model dropdown, with a search box. Returns the model picked now.
+fn model_picker(ui: &mut egui::Ui, models: &[Value], chosen: Option<&(String, String)>) -> Option<(String, String)> {
+    let pair = |m: &Value| (text(m, "providerID"), text(m, "id"));
+    let shown = match chosen {
+        Some(c) => models.iter().find(|m| pair(m) == *c).map(model_label).unwrap_or_else(|| format!("{} / {}{}", c.0, c.1, model_size(&c.0, &c.1))),
+        None if models.is_empty() => "No model: add a provider key in Settings".into(),
+        None => "Choose a model".into(),
+    };
+    // The search lasts as long as the list is open.
+    let key = egui::Id::unique("model search");
+    let saved = ui.data(|d| d.get_temp::<String>(key));
+    let combo = egui::ComboBox::from_id_salt("model").selected_text(clip(&shown, 46)).width(300.0).height(460.0).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let open = combo.show_ui(ui, |ui| {
+        ui.set_min_width(520.0);
+        let opened = saved.is_none();
+        let mut search = saved.unwrap_or_default();
+        let field = ui.add(TextEdit::singleline(&mut search).hint_text("Search models").desired_width(f32::INFINITY));
+        if opened {
+            field.request_focus();
+        }
+        let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let found: Vec<&Value> = models.iter().filter(|m| model_matches(m, &search)).collect();
+        let mut picked = None;
+        if enter && !search.trim().is_empty() {
+            picked = found.first().map(|m| pair(m));
+        }
+        if found.is_empty() {
+            ui.label(RichText::new(if models.is_empty() { "No models yet." } else { "No model matches." }).weak());
+        }
+        ScrollArea::vertical().max_height(400.0).auto_shrink([false, true]).show(ui, |ui| {
+            for m in found {
+                let this = pair(m);
+                let current = chosen == Some(&this);
+                let note = RichText::new(model_note(m));
+                let row = egui::Button::selectable(current, model_label(m)).right_text(if current { note } else { note.weak() });
+                if ui.add(row).on_hover_text("Prices are per million tokens").clicked() {
+                    picked = Some(this);
+                }
+            }
+        });
+        ui.data_mut(|d| d.insert_temp(key, search));
+        if picked.is_some() {
+            ui.close();
+        }
+        picked
+    });
+    if open.inner.is_none() {
+        ui.data_mut(|d| d.remove::<String>(key));
+    }
+    open.inner.flatten()
 }
 
 /// Selecting and copying chat text.
@@ -4674,6 +4758,25 @@ mod selftest {
 mod slim_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn models_are_found_by_any_words_of_their_name_or_id() {
+        let model = json!({"providerID": "venice", "id": "deepseek-v4-1-flash-1214-unrestricted", "name": "DeepSeek V4.1 Flash"});
+        for search in ["", "  ", "deepseek", "FLASH deep", "venice 1214", "4.1 unrestricted"] {
+            assert!(model_matches(&model, search), "{search}");
+        }
+        assert!(!model_matches(&model, "deepseek gemma"));
+        assert!(model_matches(&json!({"providerID": "venice", "id": "gemma-4-uncensored", "name": "Gemma 4 Uncensored"}), "26b"));
+    }
+
+    #[test]
+    fn a_model_shows_its_price_and_whether_it_lacks_tools() {
+        let priced = |input: f64, output: f64, tools: bool| model_note(&json!({"cost": [{"input": input, "output": output}], "capabilities": {"tools": tools}}));
+        assert_eq!(priced(0.075, 0.3, true), "$0.075 in, $0.30 out");
+        assert_eq!(priced(5.0, 25.0, false), "no tools  $5.00 in, $25.00 out");
+        assert_eq!(priced(0.0, 0.0, true), "");
+        assert_eq!(model_note(&json!({})), "");
+    }
 
     /// Presses, moves and copies over two pieces of chat text, 200 points
     /// apart, and returns what each copy put on the clipboard.
