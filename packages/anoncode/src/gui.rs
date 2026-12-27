@@ -204,6 +204,7 @@ struct Tab {
     shared: Arc<Shared>,
     sessions: Vec<Value>,
     messages: Vec<Value>,
+    heights: Heights,
     /// Text streamed for reply parts not stored yet: `(message, ordinal)`
     /// to whether it is thinking, and the text so far.
     live: BTreeMap<(String, u64), (bool, String)>,
@@ -887,7 +888,8 @@ fn stream(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx:
                         reasoning: kind == "session.reasoning.delta",
                         delta: text(data, "delta"),
                     });
-                    ctx.request_repaint();
+                    // Words can come faster than they are worth drawing.
+                    ctx.request_repaint_after(Duration::from_millis(33));
                 }
                 "session.text.delta" | "session.reasoning.delta" | "session.tool.input.delta" | "server.connected" => {}
                 "session.usage.updated" | "session.created" | "session.deleted" | "session.renamed" | "session.updated" | "session.archived" => {
@@ -933,6 +935,7 @@ impl Tab {
             shared,
             sessions: Vec::new(),
             messages: Vec::new(),
+            heights: Heights::default(),
             live: BTreeMap::new(),
             waiting: Vec::new(),
             permissions: Vec::new(),
@@ -1387,6 +1390,7 @@ impl App {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         if tab.session() == session {
                             let was_working = tab.working();
+                            tab.heights.keep_same(&tab.messages, &list);
                             tab.messages = list;
                             // It finished: not a chat just opened, nor one that only waits for something.
                             self.credits_due |= was_working && !tab.working();
@@ -2331,15 +2335,7 @@ impl App {
                         ui.add_space(40.0);
                         ui.vertical_centered(|ui| ui.label(RichText::new(if tab.session().is_empty() { "A new chat. Type below to start." } else { "…" }).weak()));
                     }
-                    for (i, m) in tab.messages.iter().enumerate() {
-                        // Stopped by the harness only until what it waits for ends.
-                        if m["type"] == "idle" && paused(&tab.messages[..=i]) {
-                            ui.label(RichText::new("Paused until what it's waiting for ends.").weak().small());
-                            ui.add_space(6.0);
-                            continue;
-                        }
-                        ui.push_id(i, |ui| message(ui, m, &tab.live));
-                    }
+                    timeline(ui, &tab.messages, &tab.live, &mut tab.heights);
                     // A reply streaming before its message is stored.
                     for ((mid, ordinal), (reasoning, body)) in &tab.live {
                         if !tab.messages.iter().any(|m| m["id"] == mid.as_str()) {
@@ -2947,6 +2943,57 @@ fn round_button(ui: &mut Ui, icon: Icon, enabled: bool) -> egui::Response {
     }
 }
 
+/// How tall each message of a chat was when last drawn, by its place in the
+/// chat, for one width and zoom.
+#[derive(Default)]
+struct Heights {
+    drawn_for: (f32, f32),
+    of: Vec<Option<f32>>,
+}
+
+impl Heights {
+    /// Forgets the messages that differ between two versions of a chat.
+    fn keep_same(&mut self, old: &[Value], new: &[Value]) {
+        self.of.resize(new.len(), None);
+        for (i, height) in self.of.iter_mut().enumerate() {
+            if old.get(i) != Some(&new[i]) {
+                *height = None;
+            }
+        }
+    }
+}
+
+/// The chat's messages. Those out of view only take up their room: laying
+/// out all of a long chat for every frame made the window lag.
+fn timeline(ui: &mut Ui, messages: &[Value], live: &BTreeMap<(String, u64), (bool, String)>, heights: &mut Heights) {
+    let drawn_for = (ui.available_width(), ui.ctx().pixels_per_point());
+    if heights.drawn_for != drawn_for {
+        *heights = Heights { drawn_for, of: Vec::new() };
+    }
+    heights.of.resize(messages.len(), None);
+    // A selection can reach past what is in view, and is copied from what is drawn.
+    let selecting = ui.ctx().with_plugin(|s: &mut Selected| s.needs_all()).unwrap_or(false);
+    let view = ui.clip_rect().expand(200.0);
+    for (i, m) in messages.iter().enumerate() {
+        let top = ui.cursor().top();
+        let unseen = heights.of[i].filter(|h| !selecting && (top > view.bottom() || top + h < view.top()));
+        if let Some(height) = unseen {
+            ui.push_id(i, |ui| ui.allocate_space(egui::vec2(ui.available_width(), height)));
+            continue;
+        }
+        let drawn = ui.push_id(i, |ui| {
+            // Stopped by the harness only until what it waits for ends.
+            if m["type"] == "idle" && paused(&messages[..=i]) {
+                ui.label(RichText::new("Paused until what it's waiting for ends.").weak().small());
+                ui.add_space(6.0);
+                return;
+            }
+            message(ui, m, live);
+        });
+        heights.of[i] = Some(drawn.response.rect.height());
+    }
+}
+
 /// One entry of a chat. Every kind of entry is drawn: nothing the model
 /// was sent is hidden.
 fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)>) {
@@ -3206,6 +3253,11 @@ impl End {
 }
 
 impl Selected {
+    /// Whether text out of view has to be drawn too, to be selected or copied.
+    fn needs_all(&self) -> bool {
+        self.all || self.dragging || self.held.as_ref().is_some_and(|(a, b)| a.id != b.id || a.at != b.at)
+    }
+
     fn all_text(&self) -> String {
         self.labels.iter().map(|l| l.whole.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n")
     }
@@ -4922,6 +4974,51 @@ mod wrap_tests {
             out.textures_delta.clear();
         }
         edge
+    }
+
+    #[test]
+    fn messages_out_of_view_keep_their_room_but_are_not_drawn() {
+        let mut chat = Vec::new();
+        for i in 0..300 {
+            chat.push(json!({"id": format!("u{i}"), "type": "user", "text": format!("Question {i}? ").repeat(1 + i % 9)}));
+            let body = format!("Some **bold** text and `code` for {i}.\n\n- one\n- two\n\n```rust\nfn main() {{ println!(\"{i}\"); }}\n```\n").repeat(1 + i % 4);
+            chat.push(json!({"id": format!("a{i}"), "type": "assistant", "content": [{"type": "text", "text": body}, {"type": "tool", "name": "read", "state": {"status": "completed", "input": {"path": "a.rs"}}}]}));
+        }
+        let ctx = egui::Context::default();
+        let mut heights = Heights::default();
+        let mut frame = |offset: f32, fresh: bool| {
+            if fresh {
+                heights = Heights::default();
+            }
+            let input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0))), ..Default::default() };
+            let (mut size, began) = (0.0, std::time::Instant::now());
+            let mut out = ctx.run_ui(input, |ui| {
+                size = ScrollArea::vertical().auto_shrink(false).vertical_scroll_offset(offset).show(ui, |ui| timeline(ui, &chat, &BTreeMap::new(), &mut heights)).content_size.y;
+            });
+            out.textures_delta.clear();
+            // What is painted in view, to compare the two ways of drawing it.
+            let seen: Vec<String> = out.shapes.iter().filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) if s.clip_rect.intersects(t.visual_bounding_rect()) => Some(format!("{:.0} {}", t.pos.y, t.galley.text())),
+                _ => None,
+            }).collect();
+            (size, seen, began.elapsed())
+        };
+        for _ in 0..3 {
+            frame(0.0, true);
+        }
+        let (mut all, mut some) = (Duration::ZERO, Duration::ZERO);
+        for offset in [0.0, 5000.0, 20_000.0, 1e6] {
+            let offset = f32::min(offset, frame(0.0, true).0 - 700.0);
+            let full = frame(offset, true);
+            let quick = frame(offset, false);
+            assert!((full.0 - quick.0).abs() < 1.0, "{} {}", full.0, quick.0);
+            assert!(!full.1.is_empty());
+            assert_eq!(full.1, quick.1);
+            all += full.2;
+            some += quick.2;
+        }
+        eprintln!("a frame of a long chat: {:?} all of it, {:?} only what is in view", all / 4, some / 4);
+        assert!(some < all);
     }
 
     #[test]
