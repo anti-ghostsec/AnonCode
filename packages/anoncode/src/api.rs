@@ -167,6 +167,15 @@ impl Client {
         self.call("POST", &format!("/api/session/{id}/command"), Some(json!({ "name": name, "text": text }))).map(|_| ())
     }
 
+    /// One answer from a model, outside any chat: nothing is stored.
+    pub fn generate_text(&self, prompt: &str, model: Option<(&str, &str)>) -> ApiResult<String> {
+        let mut body = json!({ "prompt": prompt });
+        if let Some((provider, id)) = model {
+            body["model"] = json!({ "providerID": provider, "id": id });
+        }
+        Ok(self.data("POST", "/api/experimental/generate/text", Some(body))?["text"].as_str().unwrap_or("").to_string())
+    }
+
     pub fn commands(&self) -> ApiResult<Vec<Value>> {
         self.list("/api/command")
     }

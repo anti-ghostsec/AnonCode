@@ -52,6 +52,8 @@ enum Msg {
     Models { id: String, list: Vec<Value> },
     Integrations { id: String, list: Vec<Value> },
     Commands { id: String, list: Vec<(String, String)> },
+    /// A suggested next message, for the reply `key` names.
+    Suggestion { id: String, key: String, text: String },
     /// A chat was started for a first message.
     Started { id: String, session: String },
     Notice { id: String, text: String },
@@ -204,6 +206,9 @@ struct Tab {
     /// in each so far: form id, then field key, to the options picked and
     /// the text typed.
     forms: Vec<Value>,
+    /// The suggested next message (empty: none), and the reply it was asked for.
+    suggestion: String,
+    suggested_for: String,
     form_drafts: BTreeMap<String, BTreeMap<String, (Vec<String>, String)>>,
     models: Vec<Value>,
     integrations: Vec<Value>,
@@ -353,6 +358,57 @@ fn text(v: &Value, key: &str) -> String {
 /// The commands to offer while a command name is being typed: `/` and the
 /// start of a name, with nothing after it yet. Names that start with what
 /// was typed come first, then names that only contain it.
+/// The reply a suggestion is asked for: the chat's latest reply, once the
+/// turn has ended normally. None while the agent works or after a stop.
+fn suggestion_key(messages: &[Value]) -> Option<String> {
+    let last = messages.last()?;
+    if last["type"] != "idle" || matches!(last["outcome"].as_str(), Some("failed" | "interrupted")) {
+        return None;
+    }
+    messages.iter().rev().find(|m| m["type"] == "assistant").map(|m| text(m, "id")).filter(|k| !k.is_empty())
+}
+
+/// What the model is asked: the last few messages of the chat, the person's
+/// and the agent's own words only, and how to answer.
+fn suggestion_prompt(messages: &[Value]) -> Option<String> {
+    let mut turns: Vec<String> = Vec::new();
+    for m in messages.iter().rev() {
+        let (who, words) = match m["type"].as_str() {
+            Some("user") if m["metadata"]["source"] != "loop" => ("Person", m["text"].as_str().unwrap_or("").to_string()),
+            Some("assistant") => ("Agent", m["content"].as_array().into_iter().flatten().filter(|p| p["type"] == "text").filter_map(|p| p["text"].as_str()).collect::<Vec<_>>().join("\n")),
+            _ => continue,
+        };
+        if words.trim().is_empty() {
+            continue;
+        }
+        let words: String = if words.chars().count() > 2000 { format!("...{}", words.chars().rev().take(2000).collect::<Vec<_>>().into_iter().rev().collect::<String>()) } else { words };
+        turns.push(format!("{who}: {}", words.trim()));
+        if turns.len() == 6 {
+            break;
+        }
+    }
+    if !turns.iter().any(|t| t.starts_with("Agent:")) {
+        return None;
+    }
+    turns.reverse();
+    Some(format!(
+        "Below is the end of a chat between a person and their coding agent. Guess the next message the person will send.\n\n\
+Write it as they would type it, in their words and language: short, usually under 12 words, no quotes, no label. Good guesses answer a question the agent just asked, approve what it offered (\"yes, release it\"), or ask for the obvious next step. Don't invent new tasks, and don't write as the agent.\n\n\
+If there is no clear next message, reply with NONE.\n\n<chat>\n{}\n</chat>",
+        turns.join("\n\n")
+    ))
+}
+
+/// The model's guess as one short line, or None when it had none.
+fn clean_suggestion(raw: &str) -> Option<String> {
+    let line = raw.lines().map(str::trim).find(|l| !l.is_empty())?;
+    let line = line.trim_start_matches(|c| c == '>' || c == '-').trim();
+    let line = line.strip_prefix("Person:").unwrap_or(line).trim();
+    let line = line.trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == '\u{201c}' || c == '\u{201d}').trim();
+    let none = line.trim_end_matches('.').eq_ignore_ascii_case("none");
+    (!line.is_empty() && !none && line.chars().count() <= 200).then(|| line.to_string())
+}
+
 /// What was done with a question.
 enum FormAction {
     Answer(Value),
@@ -786,6 +842,8 @@ impl Tab {
             waiting: Vec::new(),
             permissions: Vec::new(),
             forms: Vec::new(),
+            suggestion: String::new(),
+            suggested_for: String::new(),
             form_drafts: BTreeMap::new(),
             models: Vec::new(),
             integrations: Vec::new(),
@@ -1284,6 +1342,13 @@ impl App {
                         self.reconcile(&id);
                     }
                 }
+                Msg::Suggestion { id, key, text } => {
+                    if let Some(tab) = self.tabs.get_mut(&id) {
+                        if tab.suggested_for == key {
+                            tab.suggestion = text;
+                        }
+                    }
+                }
                 Msg::Commands { id, mut list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         list.sort();
@@ -1677,6 +1742,8 @@ impl App {
             });
             ui.checkbox(&mut self.settings.share_downloads, "Let the agent use my Downloads folder")
                 .on_hover_text("Your own Downloads folder is the agent's ~/Downloads, so what it downloads lands there. Off: the agent only sees its own folders, and downloads stay inside the project.");
+            ui.checkbox(&mut self.settings.suggest_next, "Suggest what to say next")
+                .on_hover_text("After each turn the chat's model guesses your next message. It shows grey in the empty message box; press Tab to use it. Each guess is one short extra request to the model.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
                 .on_hover_text("cargo's registry, npm, bun, pip and Go caches and downloaded tools are kept on disk with each project and sealed when it locks, so big builds don't start from nothing each time. Off: they live in memory and are gone when the project locks.");
             if self.settings.agent_part() != before {
@@ -1914,6 +1981,7 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         let mut open_dialog = None;
         let mut picked: Option<(String, String)> = None;
+        let suggest_on = self.settings.suggest_next;
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -2090,6 +2158,33 @@ impl App {
                 if !working {
                     tab.stop_asked = false;
                 }
+                // When a turn has ended, the model is asked once for the
+                // message the person is likely to send next. It shows grey in
+                // the empty box, and Tab puts it in.
+                match suggestion_key(&tab.messages).filter(|_| suggest_on && tab.forms.is_empty() && tab.permissions.is_empty()) {
+                    Some(key) if tab.suggested_for != key => {
+                        tab.suggested_for = key.clone();
+                        tab.suggestion.clear();
+                        if let Some(prompt) = suggestion_prompt(&tab.messages) {
+                            let (client, model, tx, ctx, id) = (tab.client.clone(), tab.model.clone(), tx.clone(), ctx.clone(), id.clone());
+                            std::thread::spawn(move || {
+                                let raw = client.generate_text(&prompt, model.as_ref().map(|(p, m)| (p.as_str(), m.as_str())));
+                                if let Some(text) = raw.ok().and_then(|r| clean_suggestion(&r)) {
+                                    let _ = tx.send(Msg::Suggestion { id, key, text });
+                                    ctx.request_repaint();
+                                }
+                            });
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        // The self-test's own suggestion stays until it is used.
+                        let pinned = cfg!(feature = "selftest") && tab.suggested_for == "selftest";
+                        if !pinned {
+                            tab.suggestion.clear();
+                        }
+                    }
+                }
                 let ready = !tab.composer.trim().is_empty() || !tab.attachments.is_empty();
                 let sent = egui::Frame::new()
                     .fill(ui.visuals().extreme_bg_color)
@@ -2158,6 +2253,7 @@ impl App {
                         } else {
                             tab.command_pick = 0;
                         }
+                        let take_suggestion = focused && !menu && tab.composer.is_empty() && !tab.suggestion.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
                         let follow = egui::Id::unique(("composer-follow", &id));
                         let edit = ScrollArea::vertical()
                             .id_salt("composer")
@@ -2166,8 +2262,9 @@ impl App {
                             // Typing at the end keeps the end in view.
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
+                                let hint = if tab.composer.is_empty() && !tab.suggestion.is_empty() { tab.suggestion.clone() } else { "Ask anything. Type / for commands.".to_string() };
                                 let out = TextEdit::multiline(&mut tab.composer)
-                                    .hint_text("Ask anything. Type / for commands.")
+                                    .hint_text(hint)
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
@@ -2197,7 +2294,18 @@ impl App {
                         // for the next key), Tab and Escape are its keys instead of
                         // moving focus or leaving the box.
                         let open_next = !command_matches(&tab.commands, &tab.composer).is_empty() && tab.command_closed.as_ref().is_none_or(|t| *t != tab.composer);
-                        ui.memory_mut(|m| m.set_focus_lock_filter(edit.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: open_next, escape: open_next }));
+                        // Tab also takes the suggestion while the box is empty.
+                        let suggesting = tab.composer.is_empty() && !tab.suggestion.is_empty();
+                        ui.memory_mut(|m| m.set_focus_lock_filter(edit.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: open_next || suggesting, escape: open_next }));
+                        if take_suggestion && tab.composer.is_empty() {
+                            tab.composer = std::mem::take(&mut tab.suggestion);
+                            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), edit.id) {
+                                let end = egui::text::CCursor::new(tab.composer.chars().count());
+                                state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+                                state.store(ui.ctx(), edit.id);
+                            }
+                            ui.memory_mut(|m| m.request_focus(edit.id));
+                        }
                         if menu && fill.is_none() && tab.command_closed.is_none() {
                             let pick = tab.command_pick;
                             let width = edit.rect.width().min(560.0);
@@ -3286,6 +3394,14 @@ mod selftest {
                 request(&app.tx, &app.ctx, &id, move || client.reply_permission(&session, &request_id, decision));
                 true
             }
+            // suggest TEXT: show TEXT as the suggested next message.
+            "suggest" => {
+                if let Some(tab) = app.tabs.get_mut(&id) {
+                    tab.suggested_for = "selftest".into();
+                    tab.suggestion = rest.to_string();
+                }
+                true
+            }
             // ask: a question with three options, as the agent's question tool asks it.
             "ask" => {
                 let session = app.tabs.get(&id).map(|t| t.session()).unwrap_or_default();
@@ -3645,5 +3761,43 @@ mod question_tests {
         assert!(form_answer(&form, &d).unwrap_err().contains("whole number"));
         d.insert("n".to_string(), (Vec::new(), "3".to_string()));
         assert_eq!(form_answer(&form, &d).unwrap(), json!({ "go": false, "why": "later", "n": 3 }));
+    }
+}
+
+#[cfg(test)]
+mod suggestion_tests {
+    use super::*;
+
+    fn chat(last: Value) -> Vec<Value> {
+        vec![
+            json!({ "type": "user", "id": "u1", "text": "fix the download bug" }),
+            json!({ "type": "assistant", "id": "a1", "content": [{ "type": "reasoning", "text": "thinking" }, { "type": "text", "text": "Fixed and committed. Want me to push and release v0.1.15?" }] }),
+            last,
+        ]
+    }
+
+    #[test]
+    fn asked_once_a_turn_has_ended_normally() {
+        assert_eq!(suggestion_key(&chat(json!({ "type": "idle" }))).as_deref(), Some("a1"));
+        assert_eq!(suggestion_key(&chat(json!({ "type": "idle", "outcome": "interrupted" }))), None);
+        assert_eq!(suggestion_key(&chat(json!({ "type": "shell", "command": "ls" }))), None, "still working");
+    }
+
+    #[test]
+    fn the_prompt_has_both_sides_but_not_the_thinking() {
+        let prompt = suggestion_prompt(&chat(json!({ "type": "idle" }))).unwrap();
+        assert!(prompt.contains("Person: fix the download bug"));
+        assert!(prompt.contains("Agent: Fixed and committed. Want me to push and release v0.1.15?"));
+        assert!(!prompt.contains("thinking"));
+        assert!(suggestion_prompt(&[json!({ "type": "user", "text": "hi" })]).is_none(), "nothing from the agent yet");
+    }
+
+    #[test]
+    fn the_guess_is_one_clean_line() {
+        assert_eq!(clean_suggestion("\"yes, release it\"\n").as_deref(), Some("yes, release it"));
+        assert_eq!(clean_suggestion("Person: push it").as_deref(), Some("push it"));
+        assert_eq!(clean_suggestion("NONE"), None);
+        assert_eq!(clean_suggestion("None."), None);
+        assert_eq!(clean_suggestion("   "), None);
     }
 }

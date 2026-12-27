@@ -164,6 +164,8 @@ pub struct Settings {
     /// The person's own Downloads folder is the agent's ~/Downloads, so
     /// what it downloads lands where the person looks for it.
     pub share_downloads: bool,
+    /// After each turn, suggest the next message (grey in the message box; Tab uses it).
+    pub suggest_next: bool,
     /// How much old tool output a chat keeps in what the model is sent.
     pub context_mode: ContextMode,
     /// Lessons kept from finished loops: not kept, kept but not sent, or sent.
@@ -191,6 +193,7 @@ impl Default for Settings {
             tool_cache: true,
             auto_lock_minutes: 0,
             share_downloads: true,
+            suggest_next: true,
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,
             disabled_plugins: Vec::new(),

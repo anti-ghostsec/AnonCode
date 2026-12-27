@@ -16,6 +16,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - AES-256-GCM vaults with an Argon2id key, wiped from memory on lock
 - The agent runs in a bubblewrap sandbox and sees only its project and your Downloads folder
 - Questions from the agent show their options to click, with a box for your own answer
+- After each turn a suggested next message waits grey in the message box; Tab puts it in
 - Nothing goes to opencode's servers, and web access is off unless you allow it
 - **Loop…** has a reviewer check each turn against your request and keep the agent going
 - FOCUS leaves old parts of a long chat out of what the model sees, without summarising
