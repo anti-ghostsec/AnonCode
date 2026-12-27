@@ -1002,6 +1002,14 @@ fn request(tx: &Sender<Msg>, ctx: &egui::Context, id: &str, work: impl FnOnce() 
     });
 }
 
+/// A notch of the wheel moves the page 100 points, about as far as in a
+/// browser. egui's own 40 is two lines, which makes a long chat sluggish.
+/// Zooming goes by the same distance, so its speed is lowered to match.
+fn wheel_speed(options: &mut egui::InputOptions) {
+    options.scroll_zoom_speed *= options.line_scroll_speed / 100.0;
+    options.line_scroll_speed = 100.0;
+}
+
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, manager: Manager, control: Option<crate::control::Control>) -> App {
         cc.egui_ctx.add_plugin(Selected::default());
@@ -1009,6 +1017,7 @@ impl App {
         cc.egui_ctx.all_styles_mut(|style| {
             style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
         });
+        cc.egui_ctx.options_mut(|o| wheel_speed(&mut o.input_options));
         crate::spell::start(Vec::new());
         // A signal only sets QUIT, and an idle window draws no frame to see
         // it: wake the window so it closes (and locks everything).
@@ -4095,7 +4104,7 @@ fn picture_viewer(ctx: &egui::Context) {
         let place = |l: Look| egui::Rect::from_center_size(rect.center() + l.offset, picture * l.scale);
         let on_picture = canvas.interact_pointer_pos().is_some_and(|p| place(now).contains(p));
         if let Some(pointer) = canvas.hover_pos() {
-            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * 0.004).exp());
+            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * 0.0016).exp());
             if factor != 1.0 {
                 look = Some(now.zoom(factor, pointer - rect.center(), picture, view));
             }
@@ -4974,6 +4983,27 @@ mod wrap_tests {
             out.textures_delta.clear();
         }
         edge
+    }
+
+    #[test]
+    fn a_wheel_notch_moves_the_page_as_far_as_in_a_browser() {
+        let ctx = egui::Context::default();
+        ctx.options_mut(|o| wheel_speed(&mut o.input_options));
+        let mut offset = 0.0f32;
+        for n in 0..60 {
+            let notch = egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -1.0), phase: egui::TouchPhase::Move, source: egui::MouseWheelSource::Unknown, modifiers: egui::Modifiers::NONE };
+            let events = if n == 2 { vec![egui::Event::PointerMoved(egui::pos2(100.0, 100.0)), notch] } else { Vec::new() };
+            let input = egui::RawInput { events, time: Some(n as f64 / 60.0), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 300.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                offset = ScrollArea::vertical().show(ui, |ui| {
+                    let gone = ui.clip_rect().top() - ui.cursor().top();
+                    ui.allocate_space(egui::vec2(200.0, 5000.0));
+                    gone
+                }).inner;
+            });
+            out.textures_delta.clear();
+        }
+        assert!((offset - 100.0).abs() < 2.0, "{offset}");
     }
 
     #[test]
