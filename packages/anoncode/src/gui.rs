@@ -2285,6 +2285,7 @@ impl App {
                                     ui.data_mut(|d| d.insert_temp(follow, left - 1));
                                     ui.ctx().request_repaint();
                                 }
+                                drag_scroll(ui, out.response.dragged());
                                 out.response
                             })
                             .inner;
@@ -2777,6 +2778,13 @@ struct Selected {
     swallow: Option<egui::PointerButton>,
     /// Ctrl+A outside a text box: the whole chat is selected.
     all: bool,
+    /// The chat selection as it last stood. egui drops a selection once
+    /// the text at either end of it is scrolled out of view (or pushed out
+    /// by a reply coming in); it is put back from here, so it is still
+    /// there to copy, and still shown when scrolled back.
+    kept: Option<egui::text_selection::LabelSelectionState>,
+    /// A press or Escape this frame: the selection was let go of on purpose.
+    forget: bool,
 }
 
 impl Selected {
@@ -2820,6 +2828,9 @@ impl egui::plugin::Plugin for Selected {
                     self.copy = Some(self.all_text());
                     continue;
                 }
+                // egui copies only the selected text it draws: none, while the
+                // selection is out of view. The same text either way.
+                Event::Copy | Event::Cut if selected && !in_text_box => self.copy = Some(self.last.clone()),
                 Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. } if selected => {
                     if let Some((_, whole)) = self.labels.iter().find(|(r, _)| r.contains(*pos)) {
                         let chosen = if self.all { self.all_text() } else { self.last.clone() };
@@ -2836,11 +2847,17 @@ impl egui::plugin::Plugin for Selected {
                         continue;
                     }
                     self.all = false;
+                    self.forget = true;
                 }
-                Event::PointerButton { pressed: true, button: PointerButton::Primary, .. } | Event::Text(_) => self.all = false,
+                Event::PointerButton { pressed: true, button: PointerButton::Primary, .. } => {
+                    self.all = false;
+                    self.forget = true;
+                }
+                Event::Text(_) => self.all = false,
                 Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
                     self.menu = None;
                     self.all = false;
+                    self.forget = true;
                 }
                 Event::MouseWheel { .. } => self.menu = None,
                 _ => {}
@@ -2854,8 +2871,22 @@ impl egui::plugin::Plugin for Selected {
         self.labels.clear();
     }
 
-    /// The whole chat, when selected, is shown as selected.
+    /// Keeps the chat selection through scrolling, and shows the whole
+    /// chat as selected when it is.
     fn on_end_pass(&mut self, ui: &mut Ui) {
+        let forget = std::mem::take(&mut self.forget);
+        let dragging = ui.input(|i| i.pointer.any_down());
+        ui.ctx().with_plugin(|l: &mut egui::text_selection::LabelSelectionState| {
+            if l.has_selection() {
+                if !dragging {
+                    self.kept = Some(l.clone());
+                }
+            } else if forget || self.all {
+                self.kept = None;
+            } else if let Some(kept) = self.kept.as_ref().filter(|_| !dragging) {
+                *l = kept.clone();
+            }
+        });
         if !self.all {
             return;
         }
@@ -2982,6 +3013,26 @@ fn edit_menu(response: &egui::Response, text: &mut String, password: bool) {
         }
         state.store(&ctx, id);
     });
+}
+
+/// While text is being selected by dragging past the top or bottom of the
+/// scroll area `ui` is in, scrolls that way, faster the further out the
+/// pointer is, so text out of view can be selected too.
+fn drag_scroll(ui: &Ui, dragging: bool) {
+    let Some(pointer) = ui.ctx().pointer_interact_pos().filter(|_| dragging) else { return };
+    let view = ui.clip_rect();
+    let past = if pointer.y < view.top() {
+        view.top() - pointer.y
+    } else if pointer.y > view.bottom() {
+        view.bottom() - pointer.y
+    } else {
+        return;
+    };
+    // Points a second: a slow start near the edge, quick further out.
+    let speed = (past.abs() * 12.0 + 80.0).min(2400.0) * past.signum();
+    let dt = ui.input(|i| i.stable_dt).min(0.1);
+    ui.scroll_with_delta(egui::vec2(0.0, speed * dt));
+    ui.ctx().request_repaint();
 }
 
 /// Puts the cursor in a field when nothing else has it.
@@ -3299,6 +3350,12 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
 /// attach PATH                attach a file to the next message
 /// fill TEXT                  put TEXT in the message box, not sent (\n: new line)
 /// say TEXT                   type TEXT and press Send
+/// reply TEXT                 show TEXT as a reply from the agent (\n: new line)
+/// mouse ACTION X Y           move|down|up|rdown|rup the pointer at (X, Y)
+/// wheel X Y DY               turn the mouse wheel there; DY < 0 scrolls down
+/// key KEYS                   ctrl+c, ctrl+v, enter... as the window gets them
+/// show                       print the clipboard, message box and more
+/// snap PATH                  save the window as a PPM picture
 /// idle                       wait until the agent's turn has ended
 /// sleep SECONDS
 /// lock                       press Lock and wait until it is locked
@@ -3456,6 +3513,14 @@ mod selftest {
                 app.show_settings = true;
                 true
             }
+            // reply TEXT: show TEXT as a reply from the agent, to check selecting and copying.
+            "reply" => {
+                if let Some(tab) = app.tabs.get_mut(&id) {
+                    let n = tab.messages.len();
+                    tab.messages.push(json!({"id": format!("selftest-{n}"), "type": "assistant", "content": [{"type": "text", "text": rest.replace("\\n", "\n")}]}));
+                }
+                true
+            }
             // fill TEXT: put TEXT in the message box without sending it; \n is a new line.
             "fill" => {
                 if let Some(tab) = app.tabs.get_mut(&id) {
@@ -3477,6 +3542,20 @@ mod selftest {
                     "rup" => app.script.events.push(button(false, egui::PointerButton::Secondary)),
                     _ => {}
                 }
+                true
+            }
+            // wheel X Y DY: turn the mouse wheel over (X, Y); a negative DY scrolls down.
+            "wheel" => {
+                let mut it = rest.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
+                let (x, y, dy) = (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0));
+                app.script.events.push(egui::Event::PointerMoved(egui::pos2(x, y)));
+                app.script.events.push(egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, dy),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                });
                 true
             }
             // key ctrl+a | ctrl+c | ctrl+v | ctrl+x | enter ...: as the window would get it.
