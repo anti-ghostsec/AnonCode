@@ -575,6 +575,15 @@ impl Manager {
             }
         }
         path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        // Without the sandbox, every other folder on the person's own PATH too, after these.
+        if !sandboxed {
+            for dir in std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default() {
+                let dir = dir.to_string_lossy().into_owned();
+                if !dir.is_empty() && !path.contains(&dir) {
+                    path.push(dir);
+                }
+            }
+        }
         // AnonCode's own plugins, then the user's, less the ones turned off in the Plugins window.
         let plugins: Vec<String> = crate::plugins::list(&self.cfg.root, &self.cfg.base)
             .into_iter()
@@ -649,7 +658,10 @@ impl Manager {
         }
         let mut env: Vec<(String, String)> = vec![
             ("PATH".into(), path.join(":")),
-            ("HOME".into(), home.to_string_lossy().into_owned()),
+            // Without the sandbox the agent works as the person, in their own home:
+            // their git settings, GitHub login and SSH keys are where git, gh and
+            // ssh look. Its own data stays in the project (the XDG folders below).
+            ("HOME".into(), if sandboxed { home.to_string_lossy().into_owned() } else { home_dir.to_string_lossy().into_owned() }),
             ("ANONCODE_INSTRUCTIONS".into(), home.join("instructions.md").to_string_lossy().into_owned()),
             ("LANG".into(), std::env::var("LANG").unwrap_or_else(|_| "C.UTF-8".into())),
             ("TERM".into(), "xterm-256color".into()),
@@ -669,6 +681,9 @@ impl Manager {
             ("ANONCODE_WORK".into(), work.to_string_lossy().into_owned()),
             ("ANONCODE_BIN".into(), bin.to_string_lossy().into_owned()),
         ];
+        if !sandboxed {
+            env.extend(own_environment(&home_dir));
+        }
         if let Some(d) = &agent_downloads {
             env.push(("XDG_DOWNLOAD_DIR".into(), d.to_string_lossy().into_owned()));
             env.push(("ANONCODE_DOWNLOADS".into(), d.to_string_lossy().into_owned()));
@@ -1055,6 +1070,29 @@ fn kill_stale(run: &Path) {
     }
     #[cfg(not(unix))]
     let _ = pid;
+}
+
+/// What an agent run without the sandbox takes from the person's own
+/// session so their tools work as in their terminal: the SSH agent, the
+/// desktop's message bus (keyrings), the display, and, since the agent's
+/// own `XDG_CONFIG_HOME` points into the project, where gh and git keep
+/// the person's settings and GitHub login.
+fn own_environment(home: &Path) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = ["SSH_AUTH_SOCK", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR", "DISPLAY", "WAYLAND_DISPLAY", "GPG_AGENT_INFO", "GH_TOKEN", "GITHUB_TOKEN", "GH_HOST"]
+        .into_iter()
+        .filter_map(|k| std::env::var(k).ok().filter(|v| !v.is_empty()).map(|v| (k.to_string(), v)))
+        .collect();
+    let config = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).unwrap_or_else(|| home.join(".config"));
+    let gh = std::env::var_os("GH_CONFIG_DIR").map(PathBuf::from).unwrap_or_else(|| config.join("gh"));
+    if gh.is_dir() {
+        env.push(("GH_CONFIG_DIR".into(), gh.to_string_lossy().into_owned()));
+    }
+    if let Some(global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        env.push(("GIT_CONFIG_GLOBAL".into(), global.to_string_lossy().into_owned()));
+    } else if !home.join(".gitconfig").exists() && config.join("git/config").is_file() {
+        env.push(("GIT_CONFIG_GLOBAL".into(), config.join("git/config").to_string_lossy().into_owned()));
+    }
+    env
 }
 
 /// The person's Downloads folder: `XDG_DOWNLOAD_DIR` from

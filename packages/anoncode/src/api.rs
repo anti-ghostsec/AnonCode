@@ -237,6 +237,28 @@ impl Client {
         self.list("/api/permission/request")
     }
 
+    /// Questions waiting for the user's answer (the agent's question tool
+    /// and other forms), every chat's.
+    pub fn forms(&self) -> ApiResult<Vec<Value>> {
+        self.list("/api/form")
+    }
+
+    /// `answer` maps each field's key to its value.
+    pub fn reply_form(&self, session: &str, form: &str, answer: Value) -> ApiResult<()> {
+        self.call("POST", &format!("/api/session/{session}/form/{form}/reply"), Some(json!({ "answer": answer }))).map(|_| ())
+    }
+
+    /// For the self-test: asks a question the way the agent's question tool does.
+    #[cfg(feature = "selftest")]
+    pub fn create_form(&self, session: &str, form: Value) -> ApiResult<Value> {
+        self.data("POST", &format!("/api/session/{session}/form"), Some(form))
+    }
+
+    /// Closes a question unanswered; `message` tells the agent why.
+    pub fn cancel_form(&self, session: &str, form: &str, message: &str) -> ApiResult<()> {
+        self.call("DELETE", &format!("/api/session/{session}/form/{form}?message={}", percent(message)), None).map(|_| ())
+    }
+
     /// `decision` is `once`, `always` or `reject`.
     pub fn reply_permission(&self, session: &str, request: &str, decision: &str) -> ApiResult<()> {
         self.call("POST", &format!("/api/session/{session}/permission/{request}/reply"), Some(json!({ "decision": decision }))).map(|_| ())

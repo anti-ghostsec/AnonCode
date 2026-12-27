@@ -48,6 +48,7 @@ enum Msg {
     /// Streamed text of a reply still being written.
     Delta { id: String, session: String, message: String, ordinal: u64, reasoning: bool, delta: String },
     Permissions { id: String, list: Vec<Value> },
+    Forms { id: String, list: Vec<Value> },
     Models { id: String, list: Vec<Value> },
     Integrations { id: String, list: Vec<Value> },
     Commands { id: String, list: Vec<(String, String)> },
@@ -199,6 +200,11 @@ struct Tab {
     /// Sent, but the agent takes them in only at its next step.
     waiting: Vec<String>,
     permissions: Vec<Value>,
+    /// Questions waiting for an answer, and what has been picked or typed
+    /// in each so far: form id, then field key, to the options picked and
+    /// the text typed.
+    forms: Vec<Value>,
+    form_drafts: BTreeMap<String, BTreeMap<String, (Vec<String>, String)>>,
     models: Vec<Value>,
     integrations: Vec<Value>,
     /// `(name, description)`, sorted by name.
@@ -347,6 +353,193 @@ fn text(v: &Value, key: &str) -> String {
 /// The commands to offer while a command name is being typed: `/` and the
 /// start of a name, with nothing after it yet. Names that start with what
 /// was typed come first, then names that only contain it.
+/// What was done with a question.
+enum FormAction {
+    Answer(Value),
+    Dismiss,
+}
+
+/// Whether a field is asked: not hidden, and every `when` condition holds
+/// against what has been answered so far.
+fn field_active(field: &Value, draft: &BTreeMap<String, (Vec<String>, String)>) -> bool {
+    if field["hidden"] == true {
+        return false;
+    }
+    field["when"].as_array().into_iter().flatten().all(|cond| {
+        let Some((picked, typed)) = draft.get(&text(cond, "key")) else { return false };
+        let wanted = match &cond["value"] {
+            Value::String(v) => v.clone(),
+            other => other.to_string(),
+        };
+        let has = picked.contains(&wanted) || (!typed.trim().is_empty() && typed.trim() == wanted);
+        let answered = !picked.is_empty() || !typed.trim().is_empty();
+        answered && if cond["op"] == "neq" { !has } else { has }
+    })
+}
+
+/// The answer to send, from what was picked and typed: a field's own text
+/// wins over a picked option for a one-answer field, and joins the picked
+/// ones for a many-answer field. Fails when a required field is empty or
+/// nothing at all was answered.
+fn form_answer(form: &Value, draft: &BTreeMap<String, (Vec<String>, String)>) -> std::result::Result<Value, String> {
+    let mut answer = serde_json::Map::new();
+    for field in form["fields"].as_array().into_iter().flatten() {
+        if !field_active(field, draft) {
+            continue;
+        }
+        let key = text(field, "key");
+        let (picked, typed) = draft.get(&key).cloned().unwrap_or_default();
+        let typed = typed.trim().to_string();
+        let name = field["title"].as_str().or(field["description"].as_str()).unwrap_or(&key).to_string();
+        let value = match field["type"].as_str().unwrap_or("string") {
+            "multiselect" => {
+                let mut all = picked.clone();
+                if !typed.is_empty() {
+                    all.push(typed.clone());
+                }
+                (!all.is_empty()).then(|| json!(all))
+            }
+            "boolean" => picked.first().map(|v| json!(v == "Yes")),
+            "number" => match typed.parse::<f64>() {
+                Ok(n) => Some(json!(n)),
+                Err(_) if typed.is_empty() => None,
+                Err(_) => return Err(format!("{name}: type a number")),
+            },
+            "integer" => match typed.parse::<i64>() {
+                Ok(n) => Some(json!(n)),
+                Err(_) if typed.is_empty() => None,
+                Err(_) => return Err(format!("{name}: type a whole number")),
+            },
+            "external" => None,
+            _ => {
+                if typed.is_empty() {
+                    picked.first().map(|v| json!(v))
+                } else {
+                    Some(json!(typed))
+                }
+            }
+        };
+        match value {
+            Some(v) => {
+                answer.insert(key, v);
+            }
+            None if field["required"] == true => return Err(format!("{name}: needs an answer")),
+            None => {}
+        }
+    }
+    if answer.is_empty() {
+        return Err("Pick or type an answer first".into());
+    }
+    Ok(Value::Object(answer))
+}
+
+/// Draws a question: each field's options as boxes to click (a circle when
+/// one answer is wanted, a square when several can be picked), a box for
+/// an answer of one's own, and Answer and Dismiss.
+fn form_ui(ui: &mut egui::Ui, form: &Value, draft: &mut BTreeMap<String, (Vec<String>, String)>, helper: bool) -> Option<FormAction> {
+    let mut action = None;
+    egui::Frame::group(ui.style()).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        let who = if helper { "A helper agent asks" } else { "The agent asks" };
+        ui.label(RichText::new(who).weak());
+        for field in form["fields"].as_array().into_iter().flatten() {
+            if !field_active(field, draft) {
+                continue;
+            }
+            let key = text(field, "key");
+            let kind = field["type"].as_str().unwrap_or("string").to_string();
+            let many = kind == "multiselect";
+            let entry = draft.entry(key.clone()).or_default();
+            ui.add_space(4.0);
+            if let Some(title) = field["title"].as_str().filter(|t| !t.is_empty()) {
+                ui.label(RichText::new(title).strong());
+            }
+            if let Some(question) = field["description"].as_str().filter(|t| !t.is_empty()) {
+                ui.label(question);
+            }
+            let mut options: Vec<(String, String)> = field["options"].as_array().into_iter().flatten().map(|o| (text(o, "label"), text(o, "description"))).collect();
+            if kind == "boolean" {
+                options = vec![("Yes".into(), String::new()), ("No".into(), String::new())];
+            }
+            for (label, about) in &options {
+                let on = entry.0.contains(label);
+                let visuals = ui.visuals().clone();
+                let clicked = ui
+                    .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
+                        egui::Frame::new()
+                            .fill(if on { visuals.selection.bg_fill.gamma_multiply(0.35) } else { visuals.faint_bg_color })
+                            .stroke(if on { visuals.selection.stroke } else { visuals.widgets.inactive.bg_stroke })
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                                    let line = egui::Stroke::new(1.5, if on { visuals.selection.stroke.color } else { visuals.weak_text_color() });
+                                    if many {
+                                        ui.painter().rect_stroke(rect.shrink(1.0), 3.0, line, egui::StrokeKind::Inside);
+                                        if on {
+                                            ui.painter().rect_filled(rect.shrink(4.0), 1.5, line.color);
+                                        }
+                                    } else {
+                                        ui.painter().circle_stroke(rect.center(), 6.0, line);
+                                        if on {
+                                            ui.painter().circle_filled(rect.center(), 3.5, line.color);
+                                        }
+                                    }
+                                    ui.vertical(|ui| {
+                                        ui.add(egui::Label::new(RichText::new(label).strong()).wrap().selectable(false));
+                                        if !about.is_empty() {
+                                            ui.add(egui::Label::new(RichText::new(about).weak()).wrap().selectable(false));
+                                        }
+                                    });
+                                });
+                            })
+                    })
+                    .response
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
+                    .clicked();
+                if clicked {
+                    if many {
+                        if on {
+                            entry.0.retain(|l| l != label);
+                        } else {
+                            entry.0.push(label.clone());
+                        }
+                    } else {
+                        entry.0 = if on { Vec::new() } else { vec![label.clone()] };
+                        entry.1.clear();
+                    }
+                }
+            }
+            if field["custom"] == true || (options.is_empty() && kind != "external") {
+                let hint = if options.is_empty() { "Type your answer" } else { "Or type your own answer" };
+                let edit = ui.add(TextEdit::singleline(&mut entry.1).hint_text(hint).desired_width(f32::INFINITY));
+                if edit.changed() && !entry.1.trim().is_empty() && !many {
+                    entry.0.clear();
+                }
+            }
+        }
+        ui.add_space(4.0);
+        let ready = form_answer(form, draft);
+        ui.horizontal(|ui| {
+            let send = ui.add_enabled(ready.is_ok(), egui::Button::new("Answer"));
+            if let Err(why) = &ready {
+                send.clone().on_disabled_hover_text(why);
+            }
+            if send.clicked() {
+                if let Ok(answer) = &ready {
+                    action = Some(FormAction::Answer(answer.clone()));
+                }
+            }
+            if ui.button("Dismiss").on_hover_text("Close the question without answering; the agent is told").clicked() {
+                action = Some(FormAction::Dismiss);
+            }
+        });
+    });
+    action
+}
+
 fn command_matches(commands: &[(String, String)], typed: &str) -> Vec<usize> {
     let Some(word) = typed.strip_prefix('/') else { return Vec::new() };
     if word.contains(char::is_whitespace) {
@@ -472,6 +665,11 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
                 send(Msg::Permissions { id: id.clone(), list });
             }
         }
+        if let Ok(list) = client.forms() {
+            if changed("forms", &list) {
+                send(Msg::Forms { id: id.clone(), list });
+            }
+        }
         round += 1;
         // With the event stream connected, changes wake this at once, so the
         // regular check can be slow; without it, check often.
@@ -587,6 +785,8 @@ impl Tab {
             live: BTreeMap::new(),
             waiting: Vec::new(),
             permissions: Vec::new(),
+            forms: Vec::new(),
+            form_drafts: BTreeMap::new(),
             models: Vec::new(),
             integrations: Vec::new(),
             commands: Vec::new(),
@@ -1049,6 +1249,13 @@ impl App {
                 Msg::Permissions { id, list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.permissions = list;
+                    }
+                }
+                Msg::Forms { id, list } => {
+                    if let Some(tab) = self.tabs.get_mut(&id) {
+                        let open: BTreeSet<String> = list.iter().map(|f| text(f, "id")).collect();
+                        tab.form_drafts.retain(|form, _| open.contains(form));
+                        tab.forms = list;
                     }
                 }
                 Msg::Models { id, list } => {
@@ -1845,6 +2052,26 @@ impl App {
                             }
                         });
                     });
+                }
+                // A question from the agent: its options to click, a box for
+                // an answer of one's own, then Answer or Dismiss.
+                let asked = tab.forms.iter().find(|f| f["sessionID"] == session.as_str()).or(tab.forms.first()).cloned();
+                if let Some(form) = asked {
+                    let form_id = text(&form, "id");
+                    let draft = tab.form_drafts.entry(form_id.clone()).or_default();
+                    let helper = form["sessionID"] != session.as_str();
+                    let mut action = None;
+                    ScrollArea::vertical().id_salt(("form", &form_id)).max_height((window_height / 2.0).max(160.0)).show(ui, |ui| {
+                        action = form_ui(ui, &form, draft, helper);
+                    });
+                    if let Some(action) = action {
+                        let (client, form_session) = (tab.client.clone(), text(&form, "sessionID"));
+                        match action {
+                            FormAction::Answer(answer) => request(&tx, &ctx, &id, move || client.reply_form(&form_session, &form_id, answer)),
+                            FormAction::Dismiss => request(&tx, &ctx, &id, move || client.cancel_form(&form_session, &form_id, "The person dismissed the question without answering. Ask in a message instead, or go on without it.")),
+                        }
+                        tab.forms.retain(|f| f["id"] != form["id"]);
+                    }
                 }
                 if !tab.notice.is_empty() {
                     ui.horizontal(|ui| {
@@ -3059,6 +3286,56 @@ mod selftest {
                 request(&app.tx, &app.ctx, &id, move || client.reply_permission(&session, &request_id, decision));
                 true
             }
+            // ask: a question with three options, as the agent's question tool asks it.
+            "ask" => {
+                let session = app.tabs.get(&id).map(|t| t.session()).unwrap_or_default();
+                let Some(tab) = app.tabs.get(&id) else { return };
+                let client = tab.client.clone();
+                let form = json!({
+                    "title": "Questions",
+                    "metadata": { "kind": "question" },
+                    "fields": [{
+                        "key": "q0", "type": "string", "title": "Download folder", "custom": true,
+                        "description": "Where should the cartoon go?",
+                        "options": [
+                            { "value": "Downloads (Recommended)", "label": "Downloads (Recommended)", "description": "Your own Downloads folder" },
+                            { "value": "Project", "label": "Project", "description": "The project folder" },
+                            { "value": "Desktop", "label": "Desktop" }
+                        ]
+                    }]
+                });
+                eprintln!("selftest: asking a question");
+                request(&app.tx, &app.ctx, &id, move || {
+                    // A new project has no chat yet: the question needs one to belong to.
+                    let session = if session.is_empty() { client.create_session(None).map(|s| text(&s, "id")).unwrap_or_default() } else { session };
+                    client.create_form(&session, form).map(|_| ())
+                });
+                true
+            }
+            // answer OPTION: pick OPTION (or type it, when no option has that
+            // label) in the first field of the question the window shows, and send it.
+            "answer" => {
+                let session = app.tabs.get(&id).map(|t| t.session()).unwrap_or_default();
+                let Some(tab) = app.tabs.get_mut(&id) else { return };
+                let Some(form) = tab.forms.iter().find(|f| f["sessionID"] == session.as_str()).or(tab.forms.first()).cloned() else {
+                    app.script.started = false;
+                    return;
+                };
+                let fields = form["fields"].as_array().cloned().unwrap_or_default();
+                let Some(first) = fields.first() else { return };
+                let mut draft = BTreeMap::new();
+                let picked = first["options"].as_array().into_iter().flatten().any(|o| text(o, "label") == rest);
+                draft.insert(text(first, "key"), if picked { (vec![rest.to_string()], String::new()) } else { (Vec::new(), rest.to_string()) });
+                match form_answer(&form, &draft) {
+                    Ok(answer) => {
+                        eprintln!("selftest: answering question {} with {answer}", text(&form, "title"));
+                        let (client, form_session, form_id) = (tab.client.clone(), text(&form, "sessionID"), text(&form, "id"));
+                        request(&app.tx, &app.ctx, &id, move || client.reply_form(&form_session, &form_id, answer));
+                    }
+                    Err(e) => eprintln!("selftest: could not answer: {e}"),
+                }
+                true
+            }
             "settings" => {
                 app.show_settings = true;
                 true
@@ -3112,6 +3389,7 @@ mod selftest {
                 eprintln!("selftest: message box: {:?}", app.tabs.get(&id).map(|t| t.composer.clone()).unwrap_or_default());
                 eprintln!("selftest: passphrase box holds {} characters", app.login_pass.chars().count());
                 eprintln!("selftest: attachments: {:?}", app.tabs.get(&id).map(|t| t.attachments.clone()).unwrap_or_default());
+                eprintln!("selftest: questions: {:?}", app.tabs.get(&id).map(|t| t.forms.iter().map(|f| text(f, "title")).collect::<Vec<_>>()).unwrap_or_default());
                 eprintln!("selftest: commands: {:?}", app.tabs.get(&id).map(|t| t.commands.iter().map(|c| c.0.clone()).collect::<Vec<_>>()).unwrap_or_default());
                 eprintln!("selftest: scale {} pointer {:?} screen {:?}", ctx.pixels_per_point(), ctx.input(|i| i.pointer.latest_pos()), ctx.content_rect());
                 true
@@ -3316,5 +3594,56 @@ mod command_menu_tests {
         assert!(names("/loop start").is_empty());
         assert!(names("/loop").is_empty());
         assert!(names("/zzz").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod question_tests {
+    use super::*;
+
+    fn question(kind: &str) -> Value {
+        json!({ "id": "f1", "sessionID": "s", "title": "Questions", "fields": [{
+            "key": "q0", "type": kind, "title": "Folder", "custom": true,
+            "options": [{ "value": "Downloads", "label": "Downloads" }, { "value": "Desktop", "label": "Desktop" }]
+        }]})
+    }
+
+    fn draft(picked: &[&str], typed: &str) -> BTreeMap<String, (Vec<String>, String)> {
+        BTreeMap::from([("q0".to_string(), (picked.iter().map(|s| s.to_string()).collect(), typed.to_string()))])
+    }
+
+    #[test]
+    fn one_answer_takes_the_pick_or_the_typed_text() {
+        let form = question("string");
+        assert!(form_answer(&form, &draft(&[], "")).is_err(), "nothing picked yet");
+        assert_eq!(form_answer(&form, &draft(&["Desktop"], "")).unwrap(), json!({ "q0": "Desktop" }));
+        assert_eq!(form_answer(&form, &draft(&["Desktop"], "  ~/Videos ")).unwrap(), json!({ "q0": "~/Videos" }));
+    }
+
+    #[test]
+    fn many_answers_join_the_picks_and_the_typed_text() {
+        let form = question("multiselect");
+        assert_eq!(form_answer(&form, &draft(&["Downloads", "Desktop"], "")).unwrap(), json!({ "q0": ["Downloads", "Desktop"] }));
+        assert_eq!(form_answer(&form, &draft(&["Desktop"], "USB stick")).unwrap(), json!({ "q0": ["Desktop", "USB stick"] }));
+    }
+
+    #[test]
+    fn required_fields_and_conditions_are_respected() {
+        let form = json!({ "fields": [
+            { "key": "go", "type": "boolean", "required": true },
+            { "key": "why", "type": "string", "required": true, "when": [{ "key": "go", "op": "eq", "value": "No" }] },
+            { "key": "n", "type": "integer" }
+        ]});
+        let mut d = BTreeMap::new();
+        assert!(form_answer(&form, &d).is_err());
+        d.insert("go".to_string(), (vec!["Yes".to_string()], String::new()));
+        assert_eq!(form_answer(&form, &d).unwrap(), json!({ "go": true }), "why is only asked after No");
+        d.insert("go".to_string(), (vec!["No".to_string()], String::new()));
+        assert!(form_answer(&form, &d).unwrap_err().contains("needs an answer"));
+        d.insert("why".to_string(), (Vec::new(), "later".to_string()));
+        d.insert("n".to_string(), (Vec::new(), "three".to_string()));
+        assert!(form_answer(&form, &d).unwrap_err().contains("whole number"));
+        d.insert("n".to_string(), (Vec::new(), "3".to_string()));
+        assert_eq!(form_answer(&form, &d).unwrap(), json!({ "go": false, "why": "later", "n": 3 }));
     }
 }
