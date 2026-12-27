@@ -5,7 +5,8 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Deferred, Effect, Schema, Scope } from "effect"
+import { Deferred, Duration, Effect, Fiber, Schema, Scope } from "effect"
+import { statSync } from "node:fs"
 import { Environment } from "../../environment/index.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
@@ -20,6 +21,18 @@ import { ShellResult } from "../../shell/result.js"
 
 export const name = "shell"
 export const DEFAULT_TIMEOUT_MS = 2 * 60 * 1_000
+// A foreground command with no timeout of its own is moved to the background
+// after this long, so a stuck one can't hold the turn (and the Stop button) forever.
+// Both can be shortened for tests (ANONCODE_SHELL_MOVE_MS, ANONCODE_SHELL_SILENT_MS).
+const fromEnv = (name: string, fallback: number) => {
+  const value = Number(process.env[name])
+  return Number.isFinite(value) && value > 0 ? value : fallback
+}
+export const MOVE_AFTER_MS = fromEnv("ANONCODE_SHELL_MOVE_MS", DEFAULT_TIMEOUT_MS)
+// Any foreground command that prints nothing for this long is moved to the
+// background too: it is most likely waiting for input that will never come.
+export const SILENT_MS = fromEnv("ANONCODE_SHELL_SILENT_MS", 60 * 1_000)
+const WATCH_EVERY_MS = Math.min(5 * 1_000, SILENT_MS / 4)
 
 const BACKGROUND_INSTRUCTION =
   "You will be notified automatically when the command finishes. The notification will include the command's output. Unless the user explicitly asks otherwise, DO NOT poll for completion, even if you need the final result to continue. Repeatedly sleeping and reading or searching the output file is polling, not useful work. You may read the current output if it lets you do useful work now, but do not repeatedly check it while waiting for the command to finish. Keep working on anything that does not depend on the result. If you have nothing else to do, end your response; you will be resumed automatically when the command finishes."
@@ -50,7 +63,7 @@ export const Input = Schema.Struct({
       "Working directory to execute the command in. Defaults to the current working directory. When possible, avoid changing directories in the command and set the working directory here instead.",
   }),
   timeout: Schema.optionalKey(NonNegativeInt).annotate({
-    description: `Timeout in milliseconds. Set to 0 to disable the timeout. Defaults to ${DEFAULT_TIMEOUT_MS} for foreground commands. Background commands have no timeout by default.`,
+    description: `Timeout in milliseconds: the command is killed after it. Without one (or 0), a foreground command still running after ${DEFAULT_TIMEOUT_MS / 1000} seconds is moved to the background and you are told. Any foreground command that prints nothing for ${SILENT_MS / 1000} seconds is moved too. Background commands have no timeout by default.`,
   }),
   background: Schema.optionalKey(Schema.Boolean).annotate({
     description:
@@ -90,6 +103,21 @@ const toolResult = (output: Output, timeout?: number) => {
     },
   }
 }
+
+// What the model is told when a foreground command was moved to the background for it.
+const movedResult = (why: "slow" | "silent", elapsed: number, shellID: string, pid: number | undefined, tail: string) => ({
+  output: [
+    why === "silent"
+      ? `The command has printed nothing for ${Math.round(SILENT_MS / 1000)} seconds, so it was moved to the background (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}). It is still running.`
+      : `The command was still running after ${Math.round(elapsed / 1000)} seconds, so it was moved to the background (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}).`,
+    tail.trim() ? `Output so far (the end of it):\n${tail}` : "It has printed nothing yet.",
+    "Commands here have no terminal and no keyboard: one that waits for a password, a passphrase, a yes/no or a login never gets an answer. Network transfers can also stall.",
+    `If it should have finished by now, stop it${pid ? ` with \`kill -- -${pid}\`` : ""} and do it another way: for git, check \`gh auth status\` and the remote, and never put a token in a command. If it is only slow (a build, a big download), leave it: you will be told when it ends.`,
+  ].join("\n\n"),
+  shellID,
+  truncated: false,
+  status: "running" as const,
+})
 
 const backgroundResult = (shellID: string, file: string) => ({
   output: `Command moved to the background (shell ID: ${shellID}).\nOutput is streaming to: ${file}`,
@@ -184,7 +212,9 @@ export const Plugin = {
           input: Input,
           output: Output,
           execute: (input, context) => {
-            const timeout = input.background === true ? (input.timeout ?? 0) : (input.timeout ?? DEFAULT_TIMEOUT_MS)
+            // No timeout of its own (or 0): it isn't killed, it is moved to the background instead.
+            const implicit = input.background !== true && !input.timeout
+            const timeout = input.background === true ? (input.timeout ?? 0) : implicit ? 0 : (input.timeout as number)
             let finalTimeout = timeout
             return Effect.gen(function* () {
               const info = yield* shell.create(
@@ -212,6 +242,15 @@ export const Plugin = {
                 if (!result.capture) return yield* new Shell.NotFoundError({ id: info.id })
                 return { ...ShellResult.output(result), status: "completed" as const }
               }).pipe(
+                // Removed while it ran: the person killed it from the window's list.
+                Effect.catchTag("Shell.NotFoundError", () =>
+                  Effect.succeed({
+                    output:
+                      "The person stopped this command from the window before it finished. Don't run it again as it was: if it was stuck, find out why (a prompt it was waiting on, the network) or ask them.",
+                    truncated: false,
+                    status: "completed" as const,
+                  }),
+                ),
                 Effect.tap((output) => Deferred.succeed(settled, output)),
                 Effect.map((output) => resultMessages(output, finalTimeout).join("\n\n")),
                 Effect.onInterrupt(() => shell.remove(info.id).pipe(Effect.ignore)),
@@ -237,13 +276,55 @@ export const Plugin = {
                 return backgroundResult(info.id, info.file)
               }
 
+              // Watches the command while the turn waits on it: one that is slow (with no
+              // timeout of its own) or silent is moved to the background, and the model
+              // is told, so it can carry on or stop it.
+              const started = Date.now()
+              let moved: "slow" | "silent" | undefined
+              const size = () => {
+                try {
+                  return statSync(info.file).size
+                } catch {
+                  return -1
+                }
+              }
+              const watcher = yield* Effect.gen(function* () {
+                let last = size()
+                let quietSince = Date.now()
+                while (true) {
+                  yield* Effect.sleep(Duration.millis(WATCH_EVERY_MS))
+                  const now = Date.now()
+                  const current = size()
+                  if (current !== last) {
+                    last = current
+                    quietSince = now
+                  }
+                  if (now - quietSince >= SILENT_MS) moved = "silent"
+                  else if (implicit && now - started >= MOVE_AFTER_MS) moved = "slow"
+                  if (moved) {
+                    yield* jobs.background(job.id)
+                    return
+                  }
+                }
+              }).pipe(Effect.forkIn(scope, { startImmediately: true }))
               const result = yield* jobs
                 .block({ id: job.id, sessionID: context.sessionID })
-                .pipe(Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)))
+                .pipe(
+                  Effect.onInterrupt(() => jobs.cancel(job.id).pipe(Effect.ignore)),
+                  Effect.ensuring(Fiber.interrupt(watcher)),
+                )
               if (result?.type === "backgrounded") {
                 yield* shell.timeout(info.id, 0)
                 finalTimeout = 0
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
+                if (moved) {
+                  const total = Math.max(0, size())
+                  const tail = yield* shell.output(info.id, { cursor: Math.max(0, total - 2_000) }).pipe(
+                    Effect.map((page) => page.output),
+                    Effect.orElseSucceed(() => ""),
+                  )
+                  return movedResult(moved, Date.now() - started, info.id, info.pid, tail)
+                }
                 return backgroundResult(info.id, info.file)
               }
               if (result?.info.status === "error")

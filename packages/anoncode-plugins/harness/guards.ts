@@ -50,8 +50,27 @@ export function callSignature(tool: string, input: unknown) {
   return `${tool} ${stable(input)}`
 }
 
-/** Before a call: the reason to refuse it, if it is a repeat that can't help. */
+/**
+ * A login token or key written into a shell command: `GH_TOKEN=gho_…`, `ghp_…`, `github_pat_…`, `sk-…`, `AKIA…`,
+ * `xoxb-…`, or a `…TOKEN=`/`…PASSWORD=`/`…API_KEY=` set to a literal. Returns it, cut short. A command shows in the chat,
+ * in the process list and in logs, so a token in one leaks. Reading one from where it is kept (`$(gh auth token)`,
+ * `$GH_TOKEN`) is fine.
+ */
+export function secretInCommand(tool: string, input: unknown) {
+  if (tool !== "shell" && tool !== "bash") return undefined
+  const command = typeof (input as { command?: unknown })?.command === "string" ? (input as { command: string }).command : ""
+  const known =
+    /\b(?:gh[opsur]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}|sk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|xox[abpr]-[A-Za-z0-9-]{10,})/.exec(command)
+  const assigned = /\b[A-Z0-9_]*(?:TOKEN|SECRET|PASSWORD|PASSWD|API_KEY|APIKEY)=(?!["']?\$)["']?([^\s"'$;&|]{12,})/.exec(command)
+  const found = known?.[0] ?? assigned?.[0]
+  return found ? `${found.slice(0, found.indexOf("=") + 1 || 6)}…` : undefined
+}
+
+/** Before a call: the reason to refuse it, if it is a repeat that can't help or would leak a secret. */
 export function refusal(guards: State, tool: string, input: unknown) {
+  const secret = secretInCommand(tool, input)
+  if (secret)
+    return `Refused: this command has a login token or key written into it ("${secret}"). Commands show in the chat, the process list and logs, so it would leak. Don't copy tokens into commands: git and gh already have the person's GitHub login (check with \`gh auth status\`), and a key that must be passed can be read where it is kept, as in \`GH_TOKEN=$(gh auth token)\`. If no login works, tell the person.`
   const failed = guards.failures[callSignature(tool, input)]
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`

@@ -108,3 +108,26 @@ test("checking a download whose progress changes is never refused; the same answ
   for (let i = 0; i < 3; i++) guards = Guards.after(guards, "shell", polled, false, "", "80M\tcartoon.mp4.part")
   expect(Guards.refusal(guards, "shell", polled)).toContain("same answer each time")
 })
+
+test("a token written into a command is refused; reading one from where it is kept is not", () => {
+  const leaks = (command: string) => Guards.secretInCommand("shell", { command })
+  for (const command of [
+    "export GH_TOKEN=gho_" + "a".repeat(36) + "; git push",
+    "git clone https://x:ghp_" + "B".repeat(36) + "@github.com/a/b",
+    "curl -H 'Authorization: Bearer sk-ant-" + "c".repeat(30) + "'",
+    "API_KEY=abcdefghijklmnop123 ./run",
+    'MY_PASSWORD="hunter2hunter2" ./login',
+  ])
+    expect(leaks(command)).toBeTruthy()
+  for (const command of [
+    "GH_TOKEN=$(gh auth token) gh pr list",
+    "echo $GITHUB_TOKEN | wc -c",
+    "git push origin main",
+    'TOKEN="$OTHER" run',
+    "grep -rn API_KEY= src",
+  ])
+    expect(leaks(command)).toBeUndefined()
+  const refused = Guards.refusal(Guards.fresh(), "shell", { command: "export GH_TOKEN=gho_" + "a".repeat(36) })
+  expect(refused).toContain("token")
+  expect(refused).not.toContain("a".repeat(36))
+})

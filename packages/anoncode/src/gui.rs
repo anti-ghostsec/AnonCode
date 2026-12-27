@@ -49,6 +49,8 @@ enum Msg {
     Delta { id: String, session: String, message: String, ordinal: u64, reasoning: bool, delta: String },
     Permissions { id: String, list: Vec<Value> },
     Forms { id: String, list: Vec<Value> },
+    /// Commands running now, with the end of what each has printed.
+    Shells { id: String, list: Vec<RunningShell> },
     Models { id: String, list: Vec<Value> },
     Integrations { id: String, list: Vec<Value> },
     Commands { id: String, list: Vec<(String, String)> },
@@ -206,6 +208,8 @@ struct Tab {
     /// in each so far: form id, then field key, to the options picked and
     /// the text typed.
     forms: Vec<Value>,
+    /// Commands running now.
+    shells: Vec<RunningShell>,
     /// The suggested next message (empty: none), and the reply it was asked for.
     suggestion: String,
     suggested_for: String,
@@ -726,10 +730,29 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
                 send(Msg::Forms { id: id.clone(), list });
             }
         }
+        // Running commands, and the end of what each has printed, while there are any.
+        let mut running = false;
+        if let Ok(list) = client.shells() {
+            let list: Vec<RunningShell> = list
+                .iter()
+                .filter(|s| s["status"] == "running")
+                .map(|s| RunningShell {
+                    id: text(s, "id"),
+                    command: text(s, "command"),
+                    started: s["time"]["started"].as_f64().unwrap_or(0.0),
+                    tail: client.shell_tail(&text(s, "id"), 1500).unwrap_or_default(),
+                })
+                .collect();
+            running = !list.is_empty();
+            let keyed: Vec<Value> = list.iter().map(|s| json!([s.id, s.tail])).collect();
+            if changed("shells", &keyed) {
+                send(Msg::Shells { id: id.clone(), list });
+            }
+        }
         round += 1;
         // With the event stream connected, changes wake this at once, so the
         // regular check can be slow; without it, check often.
-        let wait = if shared.streaming.load(Ordering::SeqCst) { 3000 } else { 450 };
+        let wait = if running { 1000 } else if shared.streaming.load(Ordering::SeqCst) { 3000 } else { 450 };
         let mut slept = 0;
         while slept < wait && !shared.wake.swap(false, Ordering::SeqCst) && !shared.stop.load(Ordering::SeqCst) {
             std::thread::sleep(Duration::from_millis(30));
@@ -842,6 +865,7 @@ impl Tab {
             waiting: Vec::new(),
             permissions: Vec::new(),
             forms: Vec::new(),
+            shells: Vec::new(),
             suggestion: String::new(),
             suggested_for: String::new(),
             form_drafts: BTreeMap::new(),
@@ -904,6 +928,7 @@ fn request(tx: &Sender<Msg>, ctx: &egui::Context, id: &str, work: impl FnOnce() 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, manager: Manager, control: Option<crate::control::Control>) -> App {
         cc.egui_ctx.add_plugin(Selected::default());
+        crate::spell::start(Vec::new());
         // A signal only sets QUIT, and an idle window draws no frame to see
         // it: wake the window so it closes (and locks everything).
         let waker = cc.egui_ctx.clone();
@@ -1224,6 +1249,7 @@ impl App {
                     match result {
                         Ok(settings) => {
                             self.settings = settings;
+                            crate::spell::set_own(&self.settings.own_words);
                             self.logged_in = true;
                             self.has_login = true;
                             self.login_error.clear();
@@ -1307,6 +1333,11 @@ impl App {
                 Msg::Permissions { id, list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         tab.permissions = list;
+                    }
+                }
+                Msg::Shells { id, list } => {
+                    if let Some(tab) = self.tabs.get_mut(&id) {
+                        tab.shells = list;
                     }
                 }
                 Msg::Forms { id, list } => {
@@ -1742,6 +1773,8 @@ impl App {
             });
             ui.checkbox(&mut self.settings.share_downloads, "Let the agent use my Downloads folder")
                 .on_hover_text("Your own Downloads folder is the agent's ~/Downloads, so what it downloads lands there. Off: the agent only sees its own folders, and downloads stay inside the project.");
+            ui.checkbox(&mut self.settings.spellcheck, "Check spelling in the message box")
+                .on_hover_text("Misspelled words are underlined in red. Right-click one to pick the spelling you meant, or add the word to the dictionary. Code in backticks, paths, links and names like HashMap are skipped.");
             ui.checkbox(&mut self.settings.suggest_next, "Suggest what to say next")
                 .on_hover_text("After each turn the chat's model guesses your next message. It shows grey in the empty message box; press Tab to use it. Each guess is one short extra request to the model.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
@@ -1982,6 +2015,7 @@ impl App {
         let mut open_dialog = None;
         let mut picked: Option<(String, String)> = None;
         let suggest_on = self.settings.suggest_next;
+        let spell_on = self.settings.spellcheck;
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -2062,6 +2096,7 @@ impl App {
                 let scroll = ScrollArea::vertical().id_salt("timeline").auto_shrink(false).max_height((window_height - tab.below).max(80.0)).stick_to_bottom(true);
                 let to_bottom = std::mem::take(&mut tab.to_bottom);
                 let mut now_waiting = false;
+                ui.data_mut(|d| d.insert_temp(running_id(), tab.shells.clone()));
                 scroll.show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if tab.messages.is_empty() {
@@ -2099,6 +2134,40 @@ impl App {
                 if now_waiting {
                     let (client, session) = (tab.client.clone(), tab.session());
                     request(&tx, &ctx, &id, move || client.interrupt_and_read(&session));
+                }
+                // Commands the chat shows running are killed from there; the
+                // ones it doesn't (moved to the background, or another chat's)
+                // are listed here, above the message box.
+                let mut kill = ui.data_mut(|d| d.remove_temp::<String>(kill_id()));
+                let shown_in_chat: Vec<String> = tab
+                    .messages
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                    .filter(|p| p["type"] == "tool" && matches!(p["state"]["status"].as_str(), Some("running" | "pending")))
+                    .map(|p| p["state"]["input"]["command"].as_str().unwrap_or("").to_string())
+                    .collect();
+                let others: Vec<RunningShell> = tab.shells.iter().filter(|s| !shown_in_chat.contains(&s.command)).cloned().collect();
+                if !others.is_empty() {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.label(RichText::new("Running in the background").small().strong());
+                        ScrollArea::vertical().id_salt("running").max_height(160.0).show(ui, |ui| {
+                            for shell in &others {
+                                ui.push_id(&shell.id, |ui| {
+                                    if running_row(ui, shell, true) {
+                                        kill = Some(shell.id.clone());
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                if let Some(shell) = kill {
+                    tab.shells.retain(|s| s.id != shell);
+                    let client = tab.client.clone();
+                    request(&tx, &ctx, &id, move || client.kill_shell(&shell));
+                    tab.shared.wake.store(true, Ordering::SeqCst);
                 }
                 let below_top = ui.cursor().top();
                 // Waiting for a yes or no. This chat's question first, then
@@ -2255,6 +2324,14 @@ impl App {
                         }
                         let take_suggestion = focused && !menu && tab.composer.is_empty() && !tab.suggestion.is_empty() && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Tab));
                         let follow = egui::Id::unique(("composer-follow", &id));
+                        // Spellcheck: the word the cursor ends is being typed, so it isn't marked yet.
+                        let cursor_byte = ui
+                            .data(|d| d.get_temp::<egui::Id>(box_id))
+                            .and_then(|e| egui::text_edit::TextEditState::load(ui.ctx(), e))
+                            .and_then(|state| state.cursor.char_range())
+                            .map(|r| tab.composer.char_indices().nth(r.primary.index.0).map_or(tab.composer.len(), |(i, _)| i));
+                        let mut spell_layouter = move |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| spell_layout(ui, buf.as_str(), wrap_width, cursor_byte);
+                        let mut laid_out: Option<(std::sync::Arc<egui::Galley>, egui::Pos2)> = None;
                         let edit = ScrollArea::vertical()
                             .id_salt("composer")
                             .max_height(max_text)
@@ -2263,13 +2340,17 @@ impl App {
                             .stick_to_bottom(true)
                             .show(ui, |ui| {
                                 let hint = if tab.composer.is_empty() && !tab.suggestion.is_empty() { tab.suggestion.clone() } else { "Ask anything. Type / for commands.".to_string() };
-                                let out = TextEdit::multiline(&mut tab.composer)
+                                let mut builder = TextEdit::multiline(&mut tab.composer)
                                     .hint_text(hint)
                                     .desired_rows(2)
                                     .desired_width(f32::INFINITY)
                                     .frame(egui::Frame::NONE)
-                                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter))
-                                    .show(ui);
+                                    .return_key(egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, Key::Enter));
+                                if spell_on {
+                                    builder = builder.layouter(&mut spell_layouter);
+                                }
+                                let out = builder.show(ui);
+                                laid_out = Some((out.galley.clone(), out.galley_pos));
                                 // After a change (a paste above all) the cursor is
                                 // scrolled to for a few frames: in the first the box
                                 // doesn't know yet how tall the new text is.
@@ -2289,7 +2370,10 @@ impl App {
                                 out.response
                             })
                             .inner;
-                        edit_menu(&edit, &mut tab.composer, false);
+                        if let Some(word) = edit_menu_spell(&edit, &mut tab.composer, false, laid_out.as_ref().filter(|_| spell_on).map(|(g, p)| (g, *p))) {
+                            // Saved with the settings once the chat is drawn.
+                            ui.data_mut(|d| d.insert_temp(egui::Id::unique("anoncode-added-word"), word));
+                        }
                         ui.data_mut(|d| d.insert_temp(box_id, edit.id));
                         // While the menu is open (judged on the text as it is now,
                         // for the next key), Tab and Escape are its keys instead of
@@ -2952,7 +3036,51 @@ fn copy_menu(response: egui::Response, whole: &str) {
 /// as Ctrl+X, Ctrl+C, Ctrl+V and Ctrl+A do. A password can only be pasted
 /// and selected.
 fn edit_menu(response: &egui::Response, text: &mut String, password: bool) {
+    edit_menu_spell(response, text, password, None);
+}
+
+/// The message box laid out with misspelled words underlined in red.
+fn spell_layout(ui: &Ui, text: &str, wrap_width: f32, cursor: Option<usize>) -> std::sync::Arc<egui::Galley> {
+    use egui::text::{LayoutJob, TextFormat};
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+    let line_height = ui.fonts_mut(|f| f.row_height(&font)) + ui.spacing().extra_text_line_spacing;
+    let plain = TextFormat { font_id: font.clone(), color, line_height: Some(line_height), ..Default::default() };
+    let marked = TextFormat { underline: egui::Stroke::new(1.5, Color32::from_rgb(230, 70, 70)), ..plain.clone() };
+    let mut job = LayoutJob::default();
+    let mut at = 0;
+    for range in crate::spell::misspelled(text, cursor) {
+        job.append(&text[at..range.start], 0.0, plain.clone());
+        job.append(&text[range.clone()], 0.0, marked.clone());
+        at = range.end;
+    }
+    job.append(&text[at..], 0.0, plain);
+    job.wrap.max_width = wrap_width;
+    job.keep_trailing_whitespace = true;
+    ui.fonts_mut(|f| f.layout_job(job))
+}
+
+/// The right-click menu on a text box, with spelling fixes at the top when
+/// it was opened on a misspelled word (`spell`: the box's text as laid out,
+/// and where). Returns a word the person added to the dictionary.
+fn edit_menu_spell(response: &egui::Response, text: &mut String, password: bool, spell: Option<(&std::sync::Arc<egui::Galley>, egui::Pos2)>) -> Option<String> {
     use egui::text::{CCursor, CCursorRange};
+    let spell_key = response.id.with("misspelled word");
+    if let (true, Some((galley, at))) = (response.secondary_clicked(), spell) {
+        let found = response.ctx.input(|i| i.pointer.interact_pos()).and_then(|pos| {
+            let char_at = galley.cursor_from_pos(pos - at).index.0;
+            let byte = text.char_indices().nth(char_at).map_or(text.len(), |(i, _)| i);
+            crate::spell::misspelled(text, None).into_iter().find(|r| r.start <= byte && byte <= r.end)
+        });
+        response.ctx.data_mut(|d| match &found {
+            Some(range) => {
+                d.insert_temp(spell_key, (range.clone(), text[range.clone()].to_string()));
+            }
+            None => d.remove::<(std::ops::Range<usize>, String)>(spell_key),
+        });
+    }
+    let word = response.ctx.data(|d| d.get_temp::<(std::ops::Range<usize>, String)>(spell_key)).filter(|(r, w)| text.get(r.clone()) == Some(w.as_str()));
+    let mut added = None;
     let ctx = response.ctx.clone();
     let id = response.id;
     // The right button's press moves the cursor and drops the selection,
@@ -2979,6 +3107,32 @@ fn edit_menu(response: &egui::Response, text: &mut String, password: bool) {
     }
     response.context_menu(|ui| {
         let mut state = egui::text_edit::TextEditState::load(&ctx, id).unwrap_or_default();
+        // Opened on a misspelled word: what it might have been, to click.
+        if let Some((range, word)) = &word {
+            let fixes = crate::spell::suggest(word);
+            if fixes.is_empty() {
+                ui.add_enabled(false, egui::Button::new(RichText::new("No suggestions").italics()));
+            }
+            for fix in fixes {
+                if ui.button(RichText::new(&fix).strong()).clicked() {
+                    text.replace_range(range.clone(), &fix);
+                    let end = text[..range.start].chars().count() + fix.chars().count();
+                    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(end))));
+                    state.store(&ctx, id);
+                    ctx.memory_mut(|m| m.request_focus(id));
+                    ctx.data_mut(|d| d.remove::<CCursorRange>(before));
+                    ui.close();
+                    return;
+                }
+            }
+            if ui.button(format!("Add \"{word}\" to dictionary")).clicked() {
+                crate::spell::add(word);
+                added = Some(word.clone());
+                ui.close();
+                return;
+            }
+            ui.separator();
+        }
         let range = ctx.data(|d| d.get_temp::<CCursorRange>(before)).or(state.cursor.char_range());
         let [a, b] = range.map_or([CCursor::new(0); 2], |r| r.sorted_cursors()).map(|c| c.index.0.min(text.chars().count()));
         let byte = |c: usize| text.char_indices().nth(c).map_or(text.len(), |(i, _)| i);
@@ -3013,6 +3167,7 @@ fn edit_menu(response: &egui::Response, text: &mut String, password: bool) {
         }
         state.store(&ctx, id);
     });
+    added
 }
 
 /// While text is being selected by dragging past the top or bottom of the
@@ -3083,6 +3238,56 @@ fn live_part(ui: &mut Ui, ordinal: u64, reasoning: bool, body: &str) {
     prose(ui, &crate::tidy::tidy(body));
 }
 
+/// A command running now.
+#[derive(Clone, Debug, Default)]
+pub struct RunningShell {
+    id: String,
+    command: String,
+    /// When it started, in milliseconds since 1970.
+    started: f64,
+    /// The end of what it has printed.
+    tail: String,
+}
+
+impl RunningShell {
+    fn elapsed(&self) -> String {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
+        let secs = ((now - self.started) / 1000.0).max(0.0) as u64;
+        if secs < 60 { format!("{secs}s") } else if secs < 3600 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{}h {:02}m", secs / 3600, secs / 60 % 60) }
+    }
+
+    /// Its last few lines, for under its name.
+    fn last_lines(&self, n: usize) -> String {
+        let lines: Vec<&str> = self.tail.trim_end().lines().collect();
+        lines[lines.len().saturating_sub(n)..].join("\n")
+    }
+}
+
+/// Where the timeline finds the running commands, and leaves a kill asked for there.
+fn running_id() -> egui::Id {
+    egui::Id::unique("anoncode-running-shells")
+}
+fn kill_id() -> egui::Id {
+    egui::Id::unique("anoncode-kill-shell")
+}
+
+/// One running command: a stop button, the time it has run, and the end
+/// of its output. Returns true when the stop button was clicked.
+fn running_row(ui: &mut Ui, shell: &RunningShell, name: bool) -> bool {
+    let mut kill = false;
+    ui.horizontal(|ui| {
+        kill = round_button(ui, Icon::Stop, true).on_hover_text("Kill this command (and what it started)").clicked();
+        ui.label(RichText::new(format!("running {}", shell.elapsed())).small().color(ui.visuals().weak_text_color()));
+        if name {
+            ui.add(egui::Label::new(RichText::new(shell.command.lines().next().unwrap_or("")).monospace().small()).truncate());
+        }
+    });
+    let tail = shell.last_lines(4);
+    let shown = if tail.is_empty() { "(nothing printed yet)".to_string() } else { tail };
+    ui.add(egui::Label::new(RichText::new(shown).monospace().small().color(ui.visuals().weak_text_color())).wrap());
+    kill
+}
+
 fn tool(ui: &mut Ui, index: usize, part: &Value) {
     let state = &part["state"];
     let status = state["status"].as_str().unwrap_or("");
@@ -3096,6 +3301,15 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
     };
     let title = format!("{} {}  ({mark})", text(part, "name"), clip(hint, 80));
     let color = if status == "error" { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+    // A command still running: how long it has run, what it has printed so
+    // far and a stop button, under its name and outside the fold.
+    let shell_id = state["metadata"]["shellID"].as_str().or(part["metadata"]["shellID"].as_str()).unwrap_or("");
+    let command = input["command"].as_str().unwrap_or("");
+    let running = if status == "running" || status == "pending" {
+        ui.data(|d| d.get_temp::<Vec<RunningShell>>(running_id())).unwrap_or_default().into_iter().find(|s| (!shell_id.is_empty() && s.id == shell_id) || (!command.is_empty() && s.command == command))
+    } else {
+        None
+    };
     egui::CollapsingHeader::new(fit(ui, RichText::new(title).monospace().small().color(color))).id_salt(("tool", index)).show(ui, |ui| {
         // A command is shown (and copied) as itself, not as JSON with its
         // quotes and line breaks escaped; the other arguments under it.
@@ -3118,6 +3332,14 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
+    if let Some(shell) = running {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 18, ..Default::default() }).show(ui, |ui| {
+            if running_row(ui, &shell, false) {
+                ui.data_mut(|d| d.insert_temp(kill_id(), shell.id.clone()));
+            }
+        });
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
 }
 
 /// A collapsing header's title cut to one line of the room there is, with
@@ -3232,6 +3454,13 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         selected_menu(ui.ctx());
+        // A word added to the spellcheck dictionary last frame: kept with the settings.
+        if let Some(word) = ui.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("anoncode-added-word"))) {
+            if !self.settings.own_words.iter().any(|w| w.eq_ignore_ascii_case(&word)) {
+                self.settings.own_words.push(word);
+                self.save_settings();
+            }
+        }
         if let Some(c) = &self.controlled {
             let lost = c.lost.load(Ordering::SeqCst);
             let (fill, text) = if lost {
@@ -3356,6 +3585,7 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
 /// key KEYS                   ctrl+c, ctrl+v, enter... as the window gets them
 /// show                       print the clipboard, message box and more
 /// snap PATH                  save the window as a PPM picture
+/// stop                       press Stop (a second stop forces it)
 /// idle                       wait until the agent's turn has ended
 /// sleep SECONDS
 /// lock                       press Lock and wait until it is locked
@@ -3513,6 +3743,20 @@ mod selftest {
                 app.show_settings = true;
                 true
             }
+            // stop: press Stop, as the window's button does (a second stop forces it).
+            "stop" => {
+                if let Some(tab) = app.tabs.get_mut(&id) {
+                    let session = tab.session();
+                    if tab.stop_asked {
+                        let _ = app.tx.send(Msg::ForceStop { id: id.clone(), session });
+                    } else {
+                        tab.stop_asked = true;
+                        let client = tab.client.clone();
+                        request(&app.tx, &app.ctx, &id, move || client.interrupt(&session));
+                    }
+                }
+                true
+            }
             // reply TEXT: show TEXT as a reply from the agent, to check selecting and copying.
             "reply" => {
                 if let Some(tab) = app.tabs.get_mut(&id) {
@@ -3585,6 +3829,7 @@ mod selftest {
                 eprintln!("selftest: passphrase box holds {} characters", app.login_pass.chars().count());
                 eprintln!("selftest: attachments: {:?}", app.tabs.get(&id).map(|t| t.attachments.clone()).unwrap_or_default());
                 eprintln!("selftest: questions: {:?}", app.tabs.get(&id).map(|t| t.forms.iter().map(|f| text(f, "title")).collect::<Vec<_>>()).unwrap_or_default());
+                eprintln!("selftest: working: {:?} waiting: {:?}", app.tabs.get(&id).map(|t| t.working()), app.tabs.get(&id).map(|t| t.waiting.clone()));
                 eprintln!("selftest: commands: {:?}", app.tabs.get(&id).map(|t| t.commands.iter().map(|c| c.0.clone()).collect::<Vec<_>>()).unwrap_or_default());
                 eprintln!("selftest: scale {} pointer {:?} screen {:?}", ctx.pixels_per_point(), ctx.input(|i| i.pointer.latest_pos()), ctx.content_rect());
                 true

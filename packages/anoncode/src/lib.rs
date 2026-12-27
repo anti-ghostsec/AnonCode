@@ -23,6 +23,8 @@ pub mod launcher;
 pub mod plugins;
 pub mod projects;
 pub mod runspace;
+#[cfg(feature = "gui")]
+pub mod spell;
 pub mod store;
 pub mod supervisor;
 pub mod tidy;

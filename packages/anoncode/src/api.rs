@@ -246,6 +246,23 @@ impl Client {
         self.list("/api/permission/request")
     }
 
+    /// Commands running now, the agent's and any others, oldest first.
+    pub fn shells(&self) -> ApiResult<Vec<Value>> {
+        self.list("/api/shell")
+    }
+
+    /// The last `bytes` of what a command has printed so far.
+    pub fn shell_tail(&self, id: &str, bytes: u64) -> ApiResult<String> {
+        let size = self.data("GET", &format!("/api/shell/{id}/output?cursor=0&limit=1"), None)?["size"].as_u64().unwrap_or(0);
+        let page = self.data("GET", &format!("/api/shell/{id}/output?cursor={}", size.saturating_sub(bytes)), None)?;
+        Ok(page["output"].as_str().unwrap_or("").to_string())
+    }
+
+    /// Kills a running command (and what it started).
+    pub fn kill_shell(&self, id: &str) -> ApiResult<()> {
+        self.call("DELETE", &format!("/api/shell/{id}"), None).map(|_| ())
+    }
+
     /// Questions waiting for the user's answer (the agent's question tool
     /// and other forms), every chat's.
     pub fn forms(&self) -> ApiResult<Vec<Value>> {

@@ -17,6 +17,9 @@ AnonCode is early. It works against real models, but parts of the window have on
 - The agent runs in a bubblewrap sandbox and sees only its project and your Downloads folder
 - Questions from the agent show their options to click, with a box for your own answer
 - After each turn a suggested next message waits grey in the message box; Tab puts it in
+- Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed above the message box
+- A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat
+- Misspelled words in the message box are underlined; right-click one to pick the spelling you meant
 - Nothing goes to opencode's servers, and web access is off unless you allow it
 - **Loop…** has a reviewer check each turn against your request and keep the agent going
 - FOCUS leaves old parts of a long chat out of what the model sees, without summarising

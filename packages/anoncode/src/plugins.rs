@@ -231,6 +231,12 @@ pub const DEFAULT_INSTRUCTIONS: &str = "# Git
 - Don't name branches after the assistant, and don't write the assistant's name into notes, logs, READMEs or .gitignore unless the code itself needs it.
 - Commit or push only when asked. Never force-push or rewrite published history without asking first.
 - Never commit secrets: keys, tokens, passwords, .env files.
+- Never write a token, key or password into a command: commands show in the chat and the process list. git and gh already have the person's login; check it with `gh auth status`. If a command can't find git or gh, run `command -v git gh` and say what you found before using another copy.
+
+# Commands
+- Your commands have no terminal and no keyboard. Anything that waits for a password, a passphrase, a yes/no or a login waits forever: pass the flag that answers it (`-y`, `--yes`, `--batch`, `--non-interactive`) or tell the person what to run themselves.
+- Run one step per command when a step can hang (network, git fetch or push, installs), so you can see which one did. Give slow ones a `timeout` or run them in the background.
+- A command that runs long or prints nothing for a minute is moved to the background and you are told. Read what it printed; if it is stuck, stop it and try another way instead of starting it again.
 
 # Project guidelines
 - Before working on a project, read its own guidelines and match its style: README, CONTRIBUTING, AGENTS.md, style or lint configs, existing notes, and how its code, commits and write-ups already look. Where the repo's conventions differ from these rules, follow the repo, except for the Git rules above.

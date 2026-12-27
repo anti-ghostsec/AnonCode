@@ -166,6 +166,10 @@ pub struct Settings {
     pub share_downloads: bool,
     /// After each turn, suggest the next message (grey in the message box; Tab uses it).
     pub suggest_next: bool,
+    /// Underline misspelled words in the message box; right-click one for fixes.
+    pub spellcheck: bool,
+    /// Words added to the spellcheck dictionary.
+    pub own_words: Vec<String>,
     /// How much old tool output a chat keeps in what the model is sent.
     pub context_mode: ContextMode,
     /// Lessons kept from finished loops: not kept, kept but not sent, or sent.
@@ -194,6 +198,8 @@ impl Default for Settings {
             auto_lock_minutes: 0,
             share_downloads: true,
             suggest_next: true,
+            spellcheck: true,
+            own_words: Vec::new(),
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,
             disabled_plugins: Vec::new(),
@@ -687,6 +693,13 @@ impl Manager {
         if !sandboxed {
             env.extend(own_environment(&home_dir));
         }
+        env.extend(git_never_waits());
+        // For testing how stuck commands are handled: shorter limits.
+        for name in ["ANONCODE_SHELL_MOVE_MS", "ANONCODE_SHELL_SILENT_MS"] {
+            if let Ok(value) = std::env::var(name) {
+                env.push((name.into(), value));
+            }
+        }
         if let Some(d) = &agent_downloads {
             env.push(("XDG_DOWNLOAD_DIR".into(), d.to_string_lossy().into_owned()));
             env.push(("ANONCODE_DOWNLOADS".into(), d.to_string_lossy().into_owned()));
@@ -1096,6 +1109,22 @@ fn own_environment(home: &Path) -> Vec<(String, String)> {
         env.push(("GIT_CONFIG_GLOBAL".into(), config.join("git/config").to_string_lossy().into_owned()));
     }
     env
+}
+
+/// Settings that keep git from hanging where no one can answer it: the
+/// agent's commands have no terminal. It never asks for a username or
+/// password (it fails at once instead), a transfer that has slowed to
+/// almost nothing for a minute gives up.
+fn git_never_waits() -> Vec<(String, String)> {
+    [
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GCM_INTERACTIVE", "never"),
+        ("GIT_HTTP_LOW_SPEED_LIMIT", "1000"),
+        ("GIT_HTTP_LOW_SPEED_TIME", "60"),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect()
 }
 
 /// The person's Downloads folder: `XDG_DOWNLOAD_DIR` from
