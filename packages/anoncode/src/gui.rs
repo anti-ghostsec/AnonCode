@@ -3661,7 +3661,7 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
                         continue;
                     };
                     let shown = ui.add(egui::Image::new(&texture).max_size(egui::vec2(360.0, 220.0)).corner_radius(4.0).sense(egui::Sense::click()));
-                    if shown.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("Click to see it full size").clicked() {
+                    if shown.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("Click to expand it: zoom with the wheel, drag to move").clicked() {
                         ui.data_mut(|d| d.insert_temp(viewer_id(), texture.clone()));
                     }
                 }
@@ -3705,23 +3705,119 @@ fn picture(ctx: &egui::Context, uri: &str) -> Option<egui::TextureHandle> {
     decoded
 }
 
-/// The picture clicked in the chat, over the window and as big as fits.
-/// A click on it, outside it, or Escape closes it.
-fn picture_viewer(ctx: &egui::Context) {
-    let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(viewer_id())) else { return };
-    let room = ctx.content_rect().size() * 0.92 - egui::vec2(24.0, 56.0);
-    let shown = egui::Modal::new(egui::Id::unique("anoncode-picture-modal")).show(ctx, |ui| {
-        let [w, h] = texture.size();
-        let image = ui.add(egui::Image::new(&texture).max_size(room.max(egui::vec2(64.0, 64.0))).sense(egui::Sense::click()));
-        ui.horizontal(|ui| {
-            ui.weak(format!("{w} × {h}"));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Close").clicked() || image.clicked()).inner
-        })
-        .inner
-    });
-    if shown.inner || shown.should_close() {
-        ctx.data_mut(|d| d.remove::<egui::TextureHandle>(viewer_id()));
+/// How an expanded picture is looked at: its size on the screen against its own, and how far its middle is from the
+/// middle of the view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Look {
+    scale: f32,
+    offset: egui::Vec2,
+}
+
+impl Look {
+    /// All of it in view, and never bigger than it is.
+    fn fit(picture: egui::Vec2, view: egui::Vec2) -> Look {
+        Look { scale: (view / picture).min_elem().min(1.0), offset: egui::Vec2::ZERO }
     }
+
+    /// Zoomed by `factor`, keeping what is under `at` (from the middle of the view) where it is.
+    fn zoom(self, factor: f32, at: egui::Vec2, picture: egui::Vec2, view: egui::Vec2) -> Look {
+        let least = Look::fit(picture, view).scale;
+        let scale = (self.scale * factor).clamp(least, 16.0);
+        Look { scale, offset: at - (at - self.offset) * (scale / self.scale) }.held(picture, view)
+    }
+
+    fn drag(self, by: egui::Vec2, picture: egui::Vec2, view: egui::Vec2) -> Look {
+        Look { offset: self.offset + by, ..self }.held(picture, view)
+    }
+
+    /// A side that fits stays in the middle; a longer one can't be dragged past its edges.
+    fn held(self, picture: egui::Vec2, view: egui::Vec2) -> Look {
+        let spare = ((picture * self.scale - view) / 2.0).max(egui::Vec2::ZERO);
+        Look { offset: self.offset.clamp(-spare, spare), ..self }
+    }
+}
+
+/// The picture clicked in the chat, over the window. The wheel or a pinch zooms where the pointer is, dragging moves
+/// it, a double click goes between all of it and close up. A click beside it, Close or Escape closes it.
+fn picture_viewer(ctx: &egui::Context) {
+    let look_id = viewer_id().with("look");
+    let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(viewer_id())) else { return };
+    let view = (ctx.content_rect().size() * 0.94 - egui::vec2(24.0, 56.0)).max(egui::vec2(64.0, 64.0));
+    let picture = texture.size_vec2();
+    let whole = Look::fit(picture, view);
+    // None: all of it, also when the window changes size.
+    let mut look = ctx.data(|d| d.get_temp::<Look>(look_id)).map(|l| l.zoom(1.0, egui::Vec2::ZERO, picture, view));
+    let shown = egui::Modal::new(egui::Id::unique("anoncode-picture-modal")).show(ctx, |ui| {
+        let (rect, canvas) = ui.allocate_exact_size(view, egui::Sense::click_and_drag());
+        let now = look.unwrap_or(whole);
+        let place = |l: Look| egui::Rect::from_center_size(rect.center() + l.offset, picture * l.scale);
+        let on_picture = canvas.interact_pointer_pos().is_some_and(|p| place(now).contains(p));
+        if let Some(pointer) = canvas.hover_pos() {
+            let factor = ui.input(|i| i.zoom_delta() * (i.smooth_scroll_delta().y * 0.004).exp());
+            if factor != 1.0 {
+                look = Some(now.zoom(factor, pointer - rect.center(), picture, view));
+            }
+        }
+        if canvas.dragged() {
+            look = Some(look.unwrap_or(now).drag(canvas.drag_delta(), picture, view));
+        }
+        if canvas.double_clicked() && on_picture {
+            let at = canvas.interact_pointer_pos().unwrap_or(rect.center()) - rect.center();
+            let closer = (1.0 / now.scale).max(2.5);
+            look = if now.scale > whole.scale * 1.01 { None } else { Some(now.zoom(closer, at, picture, view)) };
+        }
+        let beside = canvas.clicked() && !on_picture;
+        let step = |look: Option<Look>, factor: f32| Some(look.unwrap_or(now).zoom(factor, egui::Vec2::ZERO, picture, view));
+        let (closer, further, reset) = ui.input(|i| (i.key_pressed(egui::Key::Plus) || i.key_pressed(egui::Key::Equals), i.key_pressed(egui::Key::Minus), i.key_pressed(egui::Key::Num0)));
+        if closer {
+            look = step(look, 1.25);
+        }
+        if further {
+            look = step(look, 0.8);
+        }
+        let closed = ui
+            .horizontal(|ui| {
+                ui.weak(format!("{} × {}", picture.x, picture.y));
+                if ui.small_button("−").on_hover_text("Zoom out").clicked() {
+                    look = step(look, 0.8);
+                }
+                ui.weak(format!("{:.0}%", now.scale * 100.0));
+                if ui.small_button("+").on_hover_text("Zoom in").clicked() {
+                    look = step(look, 1.25);
+                }
+                if ui.small_button("Fit").on_hover_text("Show all of it").clicked() || reset {
+                    look = None;
+                }
+                ui.weak("Wheel to zoom, drag to move");
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Close").clicked()).inner
+            })
+            .inner;
+        let now = look.unwrap_or(whole);
+        let canvas = canvas.on_hover_cursor(match (canvas_held(ui), now.scale > whole.scale) {
+            (true, true) => egui::CursorIcon::Grabbing,
+            (false, true) => egui::CursorIcon::Grab,
+            _ => egui::CursorIcon::Default,
+        });
+        let uv = egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0));
+        ui.painter_at(canvas.rect).image(texture.id(), place(now), uv, Color32::WHITE);
+        closed || beside
+    });
+    let close = shown.inner || shown.should_close();
+    ctx.data_mut(|d| {
+        if close {
+            d.remove::<egui::TextureHandle>(viewer_id());
+        }
+        match look.filter(|_| !close) {
+            Some(look) => {
+                d.insert_temp(look_id, look);
+            }
+            None => d.remove::<Look>(look_id),
+        }
+    });
+}
+
+fn canvas_held(ui: &Ui) -> bool {
+    ui.input(|i| i.pointer.primary_down())
 }
 
 /// A collapsing header's title cut to one line of the room there is, with
@@ -3969,6 +4065,7 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
 /// reply TEXT                 show TEXT as a reply from the agent (\n: new line)
 /// mouse ACTION X Y           move|down|up|rdown|rup the pointer at (X, Y)
 /// wheel X Y DY               turn the mouse wheel there; DY < 0 scrolls down
+/// picture PATH               expand a picture file, as a click on one in the chat does
 /// key KEYS                   ctrl+c, ctrl+v, enter... as the window gets them
 /// show                       print the clipboard, message box and more
 /// snap PATH                  save the window as a PPM picture
@@ -4176,6 +4273,15 @@ mod selftest {
                 true
             }
             // wheel X Y DY: turn the mouse wheel over (X, Y); a negative DY scrolls down.
+            "picture" => {
+                use base64::Engine as _;
+                let bytes = std::fs::read(rest).unwrap_or_default();
+                let uri = format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes));
+                if let Some(texture) = picture(ctx, &uri) {
+                    ctx.data_mut(|d| d.insert_temp(viewer_id(), texture));
+                }
+                true
+            }
             "wheel" => {
                 let mut it = rest.split_whitespace().filter_map(|v| v.parse::<f32>().ok());
                 let (x, y, dy) = (it.next().unwrap_or(0.0), it.next().unwrap_or(0.0), it.next().unwrap_or(0.0));
@@ -4351,6 +4457,23 @@ mod selftest {
 mod slim_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn an_expanded_picture_zooms_at_the_pointer_and_stays_in_view() {
+        let (picture, view) = (egui::vec2(2000.0, 1000.0), egui::vec2(1000.0, 800.0));
+        let whole = Look::fit(picture, view);
+        assert_eq!(whole.scale, 0.5);
+        assert_eq!(Look::fit(egui::vec2(20.0, 20.0), view).scale, 1.0, "a small one isn't blown up");
+        // What is under the pointer stays there.
+        let at = egui::vec2(300.0, 100.0);
+        let close = whole.zoom(4.0, at, picture, view);
+        let under = |l: Look| (at - l.offset) / l.scale;
+        assert!((under(whole) - under(close)).length() < 0.01);
+        // Dragging stops at the edge, and zooming out ends with all of it in the middle.
+        assert_eq!(close.drag(egui::vec2(9000.0, 0.0), picture, view).offset.x, 1500.0);
+        assert_eq!(close.zoom(0.01, at, picture, view), whole);
+        assert_eq!(whole.drag(egui::vec2(50.0, 50.0), picture, view), whole);
+    }
 
     #[test]
     fn long_tool_output_is_cut_and_short_text_kept() {
