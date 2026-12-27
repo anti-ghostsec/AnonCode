@@ -170,6 +170,8 @@ pub struct Settings {
     pub spellcheck: bool,
     /// Ask for attention (the taskbar) when a chat ends or asks something while another window is in front.
     pub call_me: bool,
+    /// Show what is left at the provider and what the chat has cost, above the chat.
+    pub show_credits: bool,
     /// Words added to the spellcheck dictionary.
     pub own_words: Vec<String>,
     /// How much old tool output a chat keeps in what the model is sent.
@@ -202,6 +204,7 @@ impl Default for Settings {
             suggest_next: true,
             spellcheck: true,
             call_me: true,
+            show_credits: true,
             own_words: Vec::new(),
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,

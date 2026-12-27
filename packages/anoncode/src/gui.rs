@@ -20,6 +20,7 @@ use serde_json::{json, Value};
 use zeroize::Zeroize;
 
 use crate::api::Client;
+use crate::credits::Credits;
 use crate::supervisor::{Access, AgentPart, Approvals, Config, ContextMode, FocusDraft, LessonMode, Manager, ProjectView, Provider, Settings};
 use crate::Result;
 
@@ -38,6 +39,8 @@ enum Msg {
     /// The login finished: the shared settings, or what went wrong.
     LoggedIn(std::result::Result<Settings, String>),
     LoggedOut,
+    /// What is left at a provider (`None`: it doesn't say).
+    Credits { provider: String, credits: Option<Credits> },
     /// The shared provider keys were applied to a project's agent.
     Applied { id: String, applied: BTreeMap<String, String> },
     Unlocked { id: String, error: Option<String> },
@@ -340,6 +343,10 @@ struct App {
     plugin_note: String,
     plugin_remove: Option<String>,
     plugins_changed: bool,
+    /// What was last known to be left at each provider, and when it was asked.
+    credits: BTreeMap<String, (std::time::Instant, Option<Credits>)>,
+    /// A turn just ended, so what is left has changed.
+    credits_due: bool,
     /// The AnonCode folder and its `.anoncode` folder.
     folders: (PathBuf, PathBuf),
     /// The agent settings the open projects were started with.
@@ -876,7 +883,7 @@ fn stream(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx:
                     ctx.request_repaint();
                 }
                 "session.text.delta" | "session.reasoning.delta" | "session.tool.input.delta" | "server.connected" => {}
-                "session.created" | "session.deleted" | "session.renamed" | "session.updated" | "session.archived" => {
+                "session.usage.updated" | "session.created" | "session.deleted" | "session.renamed" | "session.updated" | "session.archived" => {
                     shared.sessions_changed.store(true, Ordering::SeqCst);
                     shared.wake.store(true, Ordering::SeqCst);
                 }
@@ -1042,6 +1049,8 @@ impl App {
             plugin_note: String::new(),
             plugin_remove: None,
             plugins_changed: false,
+            credits: BTreeMap::new(),
+            credits_due: false,
             folders,
             manager,
             tx,
@@ -1169,6 +1178,8 @@ impl App {
     /// After Settings changed: bring every open project's agent in line.
     fn settings_changed(&mut self) {
         self.save_settings();
+        // The keys may have changed.
+        self.credits.clear();
         for id in self.tabs.keys().cloned().collect::<Vec<_>>() {
             if self.tabs[&id].integrations.is_empty() {
                 self.tabs.get_mut(&id).unwrap().reconciled = false;
@@ -1371,6 +1382,7 @@ impl App {
                             let was_working = tab.working();
                             tab.messages = list;
                             // It finished: not a chat just opened, nor one that only waits for something.
+                            self.credits_due |= was_working && !tab.working();
                             let waits = paused(&tab.messages) || promises_later(&last_reply(&tab.messages));
                             if was_working && !tab.working() && !waits {
                                 call = true;
@@ -1401,6 +1413,11 @@ impl App {
                             tab.live.entry((message, ordinal)).or_insert_with(|| (reasoning, String::new())).1.push_str(&delta);
                         }
                     }
+                }
+                Msg::Credits { provider, credits } => {
+                    // Kept when one ask fails: the last known amount is close.
+                    let known = self.credits.entry(provider).or_insert((std::time::Instant::now(), None));
+                    known.1 = credits.or(known.1.take());
                 }
                 Msg::Permissions { id, list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
@@ -1853,6 +1870,8 @@ impl App {
                 .on_hover_text("Misspelled words are underlined in red. Right-click one to pick the spelling you meant, or add the word to the dictionary. Code in backticks, paths, links and names like HashMap are skipped.");
             ui.checkbox(&mut self.settings.call_me, "Flag the window in the taskbar when a chat needs me")
                 .on_hover_text("When a chat finishes its turn, or asks you something, while you are in another window. Not when it has only paused to wait for something.");
+            ui.checkbox(&mut self.settings.show_credits, "Show credits left and what the chat has cost")
+                .on_hover_text("Above the chat. Venice, DeepSeek and OpenRouter say what is left; AnonCode asks the one the chat uses, with your key, when you open a chat, about once a minute while the agent works, and every ten minutes while you use the window. It costs nothing.");
             ui.checkbox(&mut self.settings.suggest_next, "Suggest what to say next")
                 .on_hover_text("After each turn the chat's model guesses your next message. It shows grey in the empty message box; press Tab to use it. Each guess is one short extra request to the model.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
@@ -2087,6 +2106,31 @@ impl App {
         });
     }
 
+    /// What is left at the provider the chat on screen uses, asking again when what is known is old.
+    fn credits_left(&mut self, id: &str) -> Option<Credits> {
+        let tab = self.tabs.get(id)?;
+        let provider = tab.model.as_ref()?.0.clone();
+        if !self.settings.show_credits || !crate::credits::known(&provider) {
+            return None;
+        }
+        let mut key = self.settings.providers.iter().find(|p| p.id == provider).map(|p| p.key.clone()).filter(|k| !k.is_empty())?;
+        // While the agent works it is being spent; else only if the person is here to see it.
+        let after = if self.credits_due { 5 } else if tab.working() { 60 } else if ctx_focused(&self.ctx) { 600 } else { u64::MAX };
+        if self.credits.get(&provider).is_none_or(|(asked, _)| asked.elapsed().as_secs() >= after) {
+            self.credits_due = false;
+            let last = self.credits.remove(&provider).and_then(|c| c.1);
+            self.credits.insert(provider.clone(), (std::time::Instant::now(), last));
+            let (tx, ctx, provider) = (self.tx.clone(), self.ctx.clone(), provider.clone());
+            std::thread::spawn(move || {
+                let credits = crate::credits::fetch(&provider, &key);
+                key.zeroize();
+                let _ = tx.send(Msg::Credits { provider, credits });
+                ctx.request_repaint();
+            });
+        }
+        self.credits.get(&provider)?.1.clone()
+    }
+
     fn chat(&mut self, ui: &mut Ui) {
         let id = self.selected.clone();
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
@@ -2094,6 +2138,8 @@ impl App {
         let mut picked: Option<(String, String)> = None;
         let suggest_on = self.settings.suggest_next;
         let spell_on = self.settings.spellcheck;
+        let credits = self.credits_left(&id);
+        let costs_on = self.settings.show_credits;
         let Some(tab) = self.tabs.get_mut(&id) else { return };
         let height = ui.available_height();
         ui.horizontal_top(|ui| {
@@ -2173,6 +2219,21 @@ impl App {
                     if tab.working() {
                         ui.spinner();
                         ui.label(RichText::new("working").weak());
+                    }
+                    if costs_on {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let cost = crate::credits::spent(&tab.sessions, &tab.session());
+                            if cost > 0.0 {
+                                ui.label(RichText::new(format!("this chat {}", crate::credits::dollars(cost))).small().weak()).on_hover_text("What this chat has cost so far, with its helper agents and reviewers, worked out from the model's listed prices.");
+                            }
+                            if let Some(c) = &credits {
+                                if cost > 0.0 {
+                                    ui.label(RichText::new("·").small().weak());
+                                }
+                                let color = if c.low { ui.visuals().warn_fg_color } else { ui.visuals().weak_text_color() };
+                                ui.label(RichText::new(format!("{} left", c.left)).small().color(color)).on_hover_text("Credits left at the provider this chat uses. Settings can hide this.");
+                            }
+                        });
                     }
                 });
                 ui.separator();
@@ -4249,6 +4310,13 @@ mod selftest {
                     app.run(&id, move |m| m.lock(&target).map(|()| "Locked.".to_string()));
                 }
                 !first && !app.tabs.contains_key(&id) && !app.busy.contains(&id)
+            }
+            "cost" => {
+                let tab = app.tabs.get_mut(&id);
+                if let Some(s) = tab.and_then(|t| t.sessions.first_mut()) {
+                    s["cost"] = json!(rest.parse::<f64>().unwrap_or(0.0));
+                }
+                true
             }
             "tasks" => {
                 if let Some(tab) = app.tabs.get(&id) {

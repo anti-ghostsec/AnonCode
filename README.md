@@ -19,6 +19,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - After each turn a suggested next message waits grey in the message box; Tab puts it in
 - Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed above the message box
 - Write while a command is running and the command moves to the background, so the agent reads your message within seconds
+- Above the chat: credits left at the provider (Venice, DeepSeek, OpenRouter) and what this chat has cost, helper agents included
 - A Tasks list shows running and ended commands, how each ended, and its output
 - The agent can ask to be woken when a background command prints something, such as a server's ready line or an error
 - A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat

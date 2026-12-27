@@ -13,6 +13,8 @@
 #[cfg(feature = "gui")]
 pub mod api;
 pub mod control;
+#[cfg(feature = "gui")]
+pub mod credits;
 pub mod efs;
 pub mod focus;
 pub mod fsx;
