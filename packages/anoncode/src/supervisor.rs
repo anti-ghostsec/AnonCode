@@ -172,6 +172,8 @@ pub struct Settings {
     pub call_me: bool,
     /// Show what is left at the provider and what the chat has cost, above the chat.
     pub show_credits: bool,
+    /// Dollars (in cents) a chat may cost before it waits and asks to go on. 0: no limit.
+    pub spend_limit_cents: u32,
     /// Words added to the spellcheck dictionary.
     pub own_words: Vec<String>,
     /// How much old tool output a chat keeps in what the model is sent.
@@ -205,6 +207,7 @@ impl Default for Settings {
             spellcheck: true,
             call_me: true,
             show_credits: true,
+            spend_limit_cents: 100,
             own_words: Vec::new(),
             context_mode: ContextMode::Auto,
             lessons: LessonMode::Shadow,
@@ -233,6 +236,7 @@ impl Settings {
         self.disabled_plugins.hash(&mut hasher);
         self.instructions.hash(&mut hasher);
         self.share_downloads.hash(&mut hasher);
+        self.spend_limit_cents.hash(&mut hasher);
         hasher.finish()
     }
 }
@@ -732,6 +736,7 @@ impl Manager {
             env.push(("RUSTUP_HOME".into(), if sandboxed { format!("{SANDBOX_TOOLS}/.rustup") } else { home_dir.join(".rustup").to_string_lossy().into_owned() }));
         }
         env.push(("ANONCODE_FOCUS".into(), if settings.focus { "on".into() } else { "off".into() }));
+        env.push(("ANONCODE_SPEND_LIMIT".into(), format!("{:.2}", settings.spend_limit_cents as f64 / 100.0)));
         env.push(("ANONCODE_CONTEXT_MODE".into(), match settings.context_mode { ContextMode::Auto => "auto", ContextMode::Local => "local", ContextMode::Cloud => "cloud" }.into()));
         env.push(("ANONCODE_LESSONS".into(), match settings.lessons { LessonMode::Off => "off", LessonMode::Shadow => "shadow", LessonMode::Use => "use" }.into()));
         env.push(("ANONCODE_FOCUS_SHARE".into(), settings.focus_share.clamp(20, 95).to_string()));

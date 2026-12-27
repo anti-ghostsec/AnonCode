@@ -81,7 +81,9 @@ export default Plugin.define({
     // Guards: refuse a call that is a repeat that can't help.
     await ctx.tool.hook("execute.before", async (event) => {
       const session = await load(event.sessionID)
-      const refused = Guards.refusal(session.guards, event.tool, event.input)
+      // A server runs until it is stopped, so nothing is waited for there.
+      const busy = [...running.values()].some((work) => work.sessionID === event.sessionID && !Wake.SERVER.test(work.command))
+      const refused = Guards.refusal(session.guards, event.tool, event.input, Date.now(), busy)
       // What it waits for may have ended since its last look: then this look is worth it.
       const target = refused?.startsWith(Guards.WAITING) ? Bridge.awaiting(event.sessionID) : undefined
       const over = target !== undefined && (await Waits.running(target, folderOf(event.sessionID))) === false

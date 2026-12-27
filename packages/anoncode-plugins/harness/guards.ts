@@ -106,10 +106,13 @@ export function statusCheck(tool: string, input: unknown) {
   if (/\bgh\s+run\s+watch\b|--watch\b|--log\b|--log-failed\b/.test(value.command)) return false
   const looks =
     /^(?:ps\b.*\s-?-?p(?:id)?[\s=]*\d|pgrep\b|kill\s+-0\b|gh\s+run\s+(?:list|view)\b|gh\s+pr\s+(?:checks|status)\b|gh\s+api\b.*(?:\/actions\/|check-runs|check-suites|\/status\b)|glab\s+ci\s+(?:status|list|get)\b|(?:cat|tail|head|wc|ls|stat|grep)\b.*(?:\bsh_\w+\.out|\/proc\/\d+))/
-  const plumbing = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|sed|cut|sort|tr|test|\[|ps)(?:\s|$)/
+  const plumbing = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|sed|cut|sort|tr|test|\[|ps|git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|rev-list|remote|ls-remote|ls-files))(?:\s|$)/
   const all = parts(value.command)
   return all.some((part) => looks.test(part)) && all.every((part) => looks.test(part) || plumbing.test(part))
 }
+
+const stillRunning = (looks: number) =>
+  `${WAITING} You have looked ${looks} times, and looking again doesn't make it finish sooner; each look costs the person credits. You are woken when it ends: AnonCode watches your background commands, and a process or GitHub run you have looked at. So just end your turn now, saying in one line what you are waiting for. If there is other work that doesn't depend on it, do that instead.`
 
 /** The simple commands a command line is made of. */
 function parts(command: string) {
@@ -127,8 +130,11 @@ export function woken(guards: State): State {
   return { ...guards, checks: undefined }
 }
 
-/** Before a call: the reason to refuse it, if it is a repeat that can't help or would leak a secret. */
-export function refusal(guards: State, tool: string, input: unknown, now = Date.now()) {
+/**
+ * Before a call: the reason to refuse it, if it is a repeat that can't help or would leak a secret. `busy`: a command
+ * this chat started is still running in the background, so a harmless command repeated is a wait for it.
+ */
+export function refusal(guards: State, tool: string, input: unknown, now = Date.now(), busy = false) {
   const secret = secretInCommand(tool, input)
   if (secret)
     return `Refused: this command has a login token or key written into it ("${secret}"). Commands show in the chat, the process list and logs, so it would leak. Don't copy tokens into commands: git and gh already have the person's GitHub login (check with \`gh auth status\`), and a key that must be passed can be read where it is kept, as in \`GH_TOKEN=$(gh auth token)\`. If no login works, tell the person.`
@@ -139,12 +145,16 @@ export function refusal(guards: State, tool: string, input: unknown, now = Date.
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`
   if (guards.checks && guards.checks.count >= FREE_CHECKS && now - guards.checks.at < CHECK_AGAIN_MS && statusCheck(tool, input))
-    return `${WAITING} You have looked ${guards.checks.count} times, and looking again doesn't make it finish sooner; each look costs the person credits. You are woken when it ends: AnonCode watches your background commands, and a process or GitHub run you have looked at. So just end your turn now, saying in one line what you are waiting for. If there is other work that doesn't depend on it, do that instead.`
+    return stillRunning(guards.checks.count)
   // Polling is a cycle too, but its own message says what to do instead, so it is checked first.
   const command = pollingCommand(tool, input)
-  if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
+  const waits = busy && (tool === "shell" || tool === "bash") && !works(tool, input)
+  if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT) {
+    if (waits) return stillRunning(guards.poll.count)
     return `Refused: you have run "${clip(command, 120)}" with a sleep ${guards.poll.count} times in a row, and it gave the same answer each time. Polling does not make it finish sooner. Wait for the notice that background work has ended, do something else meanwhile, or tell the user what you are waiting for.`
+  }
   const period = cycle(guards.recent ?? [], callSignature(tool, input))
+  if (period && waits) return stillRunning(REPEAT_LIMIT)
   if (period)
     return period === 1
       ? `Refused: this exact ${tool} call has already run ${REPEAT_LIMIT} times in a row. Nothing changed in between, so it can't give anything new (an edit is already made, a file already read, a command already run). Take a different step: look at what the result says, change something, or tell the user what is blocking you.`
@@ -184,7 +194,7 @@ function works(tool: string, input: unknown) {
   if (tool !== "shell" && tool !== "bash") return ["edit", "write", "patch", "subagent"].includes(tool)
   const command = (input as { command?: unknown })?.command
   if (typeof command !== "string") return false
-  const reads = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|cut|sort|tr|test|\[|sed\s+-n|pwd|whoami|uptime|free|df|du|find|rg|file|which|git\s+(?:status|log|diff|show|branch|rev-parse|remote)|gh\s+(?:run|pr|auth|repo|release)\s+(?:view|list|status|checks)|ps|pgrep|kill\s+-0)(?:\s|$)/
+  const reads = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|cut|sort|tr|test|\[|sed\s+-n|pwd|whoami|uptime|free|df|du|find|rg|file|which|git\s+(?:-C\s+\S+\s+)?(?:status|log|diff|show|branch|rev-parse|rev-list|remote|ls-remote|ls-files)|gh\s+(?:run|pr|auth|repo|release)\s+(?:view|list|status|checks)|ps|pgrep|kill\s+-0)(?:\s|$)/
   return !parts(command).every((part) => reads.test(part))
 }
 

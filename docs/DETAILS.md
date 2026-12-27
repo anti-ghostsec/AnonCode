@@ -83,6 +83,9 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   `import -window root`, scrot, grim, ImageGrab and the like) is refused once with the headless ways to
   make the picture instead. Inside `xvfb-run` or `Xvfb` it is allowed, and the same command run again
   goes through, for when the person asked for their own screen.
+- **Spending limit.** Before each request to the model the server adds up what the chat has cost, with
+  its helper agents and reviewers. At the limit in Settings the request waits and you are asked: spend as
+  much again, no limit for this chat, or stop. It goes by listed prices, so a model without any isn't limited.
 - **Wake-up watch.** When a chat goes idle the harness notes what of its own is still running in the
   background and whether its last reply promises to carry on later. It sends one "Wake-up check" when
   that work has ended but the chat wasn't woken within 45 seconds (a wake-up can be lost, for example

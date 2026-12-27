@@ -30,7 +30,7 @@ export const REMIND_AGAIN_MS = 30 * 60_000
 export type Item = { key: string; label: string; outside?: boolean; server?: boolean }
 
 /** A command that is meant to keep running, so waiting long on it means nothing. */
-const SERVER = /\b(?:serve|server|dev|start|watch|vite|nodemon|http\.server|runserver|uvicorn|gunicorn|nginx)\b|\btail\s+-[fF]/
+export const SERVER = /\b(?:serve|server|dev|start|watch|vite|nodemon|http\.server|runserver|uvicorn|gunicorn|nginx)\b|\btail\s+-[fF]/
 
 export type Watch = {
   since: number

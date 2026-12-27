@@ -547,7 +547,7 @@ fn form_ui(ui: &mut egui::Ui, form: &Value, draft: &mut BTreeMap<String, (Vec<St
     let mut action = None;
     egui::Frame::group(ui.style()).show(ui, |ui| {
         ui.set_width(ui.available_width());
-        let who = if helper { "A helper agent asks" } else { "The agent asks" };
+        let who = if form["metadata"]["kind"] == "spending" { "AnonCode asks" } else if helper { "A helper agent asks" } else { "The agent asks" };
         ui.label(RichText::new(who).weak());
         for field in form["fields"].as_array().into_iter().flatten() {
             if !field_active(field, draft) {
@@ -1872,6 +1872,16 @@ impl App {
                 .on_hover_text("When a chat finishes its turn, or asks you something, while you are in another window. Not when it has only paused to wait for something.");
             ui.checkbox(&mut self.settings.show_credits, "Show credits left and what the chat has cost")
                 .on_hover_text("Above the chat. Venice, DeepSeek and OpenRouter say what is left; AnonCode asks the one the chat uses, with your key, when you open a chat, about once a minute while the agent works, and every ten minutes while you use the window. It costs nothing.");
+            ui.horizontal(|ui| {
+                let mut dollars = self.settings.spend_limit_cents as f64 / 100.0;
+                ui.label("Ask before a chat costs more than");
+                if ui.add(egui::DragValue::new(&mut dollars).range(0.0..=1000.0).speed(0.05).prefix("$").fixed_decimals(2)).changed() {
+                    self.settings.spend_limit_cents = (dollars * 100.0).round() as u32;
+                }
+                ui.label(RichText::new(if self.settings.spend_limit_cents == 0 { "(no limit)" } else { "(0: no limit)" }).weak());
+            })
+            .response
+            .on_hover_text("The chat stops spending there and asks whether to go on. Helper agents and reviewers count. It goes by the model's listed prices, so a model without any is not limited.");
             ui.checkbox(&mut self.settings.suggest_next, "Suggest what to say next")
                 .on_hover_text("After each turn the chat's model guesses your next message. It shows grey in the empty message box; press Tab to use it. Each guess is one short extra request to the model.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
@@ -2238,6 +2248,76 @@ impl App {
                 });
                 ui.separator();
 
+                // Commands the chat shows running are killed from there; the
+                // ones it doesn't (moved to the background, or another chat's)
+                // are listed here, above the chat.
+                let mut kill = ui.data_mut(|d| d.remove_temp::<String>(kill_id()));
+                if tab.shared.tasks_open.load(Ordering::SeqCst) {
+                    let mut open = true;
+                    let running: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting()).cloned().collect();
+                    egui::Window::new("Tasks").id(egui::Id::unique(("tasks", &id))).open(&mut open).collapsible(false).default_size([560.0, 420.0]).pivot(egui::Align2::RIGHT_TOP).default_pos(ctx.content_rect().right_top() + egui::vec2(-16.0, 170.0)).show(&ctx, |ui| {
+                        kill = tasks(ui, &running, &tab.ended, &mut tab.task).or(kill.take());
+                    });
+                    if !open {
+                        tab.shared.tasks_open.store(false, Ordering::SeqCst);
+                    }
+                }
+                let shown_in_chat: Vec<String> = tab
+                    .messages
+                    .iter()
+                    .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                    .filter(|p| p["type"] == "tool" && matches!(p["state"]["status"].as_str(), Some("running" | "pending")))
+                    .map(|p| p["state"]["input"]["command"].as_str().unwrap_or("").to_string())
+                    .collect();
+                let others: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting() && !shown_in_chat.contains(&s.command)).cloned().collect();
+                if tab.shells.iter().any(|s| !s.lasting()) {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
+                // Idle and waiting: say what for, and offer to wake it by hand.
+                let idle = !tab.working() && !tab.messages.is_empty();
+                let promised = idle && others.is_empty() && (paused(&tab.messages) || suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages)));
+                let mut wake_now = false;
+                if promised {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(RichText::new("The agent is waiting for something to finish. If AnonCode can see it end (a process or a GitHub run), it wakes the agent then; otherwise the agent checks in every 30 minutes. Only those check-ins use the model.").small());
+                            wake_now = ui.small_button("Wake it now").clicked();
+                        });
+                    });
+                }
+                if !others.is_empty() {
+                    ui.group(|ui| {
+                        ui.set_width(ui.available_width());
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Running in the background").small().strong());
+                            if idle {
+                                ui.label(RichText::new("· the agent carries on when it ends").small().color(ui.visuals().weak_text_color()));
+                                wake_now |= ui.small_button("Wake it now").on_hover_text("Have the agent look at this now instead of waiting").clicked();
+                            }
+                        });
+                        ScrollArea::vertical().id_salt("running").max_height(96.0).show(ui, |ui| {
+                            for shell in &others {
+                                ui.push_id(&shell.id, |ui| {
+                                    if running_row(ui, shell, true) {
+                                        kill = Some(shell.id.clone());
+                                    }
+                                });
+                            }
+                        });
+                    });
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                }
+                if wake_now && tab.composer.is_empty() {
+                    tab.composer = "Check on what you're waiting for (its output so far, or whether it has finished) and carry on. If it's stuck, stop it and tell me.".to_string();
+                    tab.press_send = true;
+                }
+                if let Some(shell) = kill {
+                    tab.shells.retain(|s| s.id != shell);
+                    let client = tab.client.clone();
+                    request(&tx, &ctx, &id, move || client.kill_shell(&shell));
+                    tab.shared.wake.store(true, Ordering::SeqCst);
+                }
                 // Room for what goes under the chat, as tall as it was last
                 // frame: the message box grows with its text (up to a limit).
                 let window_height = ui.available_height();
@@ -2289,77 +2369,7 @@ impl App {
                     let (client, session) = (tab.client.clone(), tab.session());
                     request(&tx, &ctx, &id, move || client.interrupt_and_read(&session));
                 }
-                // Commands the chat shows running are killed from there; the
-                // ones it doesn't (moved to the background, or another chat's)
-                // are listed here, above the message box.
                 let below_top = ui.cursor().top();
-                let mut kill = ui.data_mut(|d| d.remove_temp::<String>(kill_id()));
-                if tab.shared.tasks_open.load(Ordering::SeqCst) {
-                    let mut open = true;
-                    let running: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting()).cloned().collect();
-                    egui::Window::new("Tasks").id(egui::Id::unique(("tasks", &id))).open(&mut open).collapsible(false).default_size([560.0, 420.0]).pivot(egui::Align2::RIGHT_TOP).default_pos(ctx.content_rect().right_top() + egui::vec2(-16.0, 76.0)).show(&ctx, |ui| {
-                        kill = tasks(ui, &running, &tab.ended, &mut tab.task).or(kill.take());
-                    });
-                    if !open {
-                        tab.shared.tasks_open.store(false, Ordering::SeqCst);
-                    }
-                }
-                let shown_in_chat: Vec<String> = tab
-                    .messages
-                    .iter()
-                    .flat_map(|m| m["content"].as_array().into_iter().flatten())
-                    .filter(|p| p["type"] == "tool" && matches!(p["state"]["status"].as_str(), Some("running" | "pending")))
-                    .map(|p| p["state"]["input"]["command"].as_str().unwrap_or("").to_string())
-                    .collect();
-                let others: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting() && !shown_in_chat.contains(&s.command)).cloned().collect();
-                if tab.shells.iter().any(|s| !s.lasting()) {
-                    ctx.request_repaint_after(Duration::from_millis(500));
-                }
-                // Idle and waiting: say what for, and offer to wake it by hand.
-                let idle = !tab.working() && !tab.messages.is_empty();
-                let promised = idle && others.is_empty() && (paused(&tab.messages) || suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages)));
-                let mut wake_now = false;
-                if promised {
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("The agent is waiting for something to finish. If AnonCode can see it end (a process or a GitHub run), it wakes the agent then; otherwise the agent checks in every 30 minutes. Only those check-ins use the model.").small());
-                            wake_now = ui.small_button("Wake it now").clicked();
-                        });
-                    });
-                }
-                if !others.is_empty() {
-                    ui.group(|ui| {
-                        ui.set_width(ui.available_width());
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new("Running in the background").small().strong());
-                            if idle {
-                                ui.label(RichText::new("· the agent carries on when it ends").small().color(ui.visuals().weak_text_color()));
-                                wake_now |= ui.small_button("Wake it now").on_hover_text("Have the agent look at this now instead of waiting").clicked();
-                            }
-                        });
-                        ScrollArea::vertical().id_salt("running").max_height(160.0).show(ui, |ui| {
-                            for shell in &others {
-                                ui.push_id(&shell.id, |ui| {
-                                    if running_row(ui, shell, true) {
-                                        kill = Some(shell.id.clone());
-                                    }
-                                });
-                            }
-                        });
-                    });
-                    ctx.request_repaint_after(Duration::from_secs(1));
-                }
-                if wake_now && tab.composer.is_empty() {
-                    tab.composer = "Check on what you're waiting for (its output so far, or whether it has finished) and carry on. If it's stuck, stop it and tell me.".to_string();
-                    tab.press_send = true;
-                }
-                if let Some(shell) = kill {
-                    tab.shells.retain(|s| s.id != shell);
-                    let client = tab.client.clone();
-                    request(&tx, &ctx, &id, move || client.kill_shell(&shell));
-                    tab.shared.wake.store(true, Ordering::SeqCst);
-                }
                 // Waiting for a yes or no. This chat's question first, then
                 // any other: a helper agent the chat started asks from a
                 // chat of its own, and this one waits until it is answered.
@@ -3561,7 +3571,7 @@ fn running_row(ui: &mut Ui, shell: &RunningShell, name: bool) -> bool {
             ui.add(egui::Label::new(RichText::new(shell.command.lines().next().unwrap_or("")).monospace().small()).truncate());
         }
     });
-    let tail = shell.last_lines(4);
+    let tail = shell.last_lines(if name { 1 } else { 4 });
     let shown = if tail.is_empty() { "(nothing printed yet)".to_string() } else { tail };
     ui.add(egui::Label::new(RichText::new(shown).monospace().small().color(ui.visuals().weak_text_color())).wrap());
     kill

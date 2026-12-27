@@ -17,9 +17,10 @@ AnonCode is early. It works against real models, but parts of the window have on
 - The agent runs in a bubblewrap sandbox and sees only its project and your Downloads folder
 - Questions from the agent show their options to click, with a box for your own answer
 - After each turn a suggested next message waits grey in the message box; Tab puts it in
-- Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed above the message box
+- Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed at the top of the chat
 - Write while a command is running and the command moves to the background, so the agent reads your message within seconds
 - Above the chat: credits left at the provider (Venice, DeepSeek, OpenRouter) and what this chat has cost, helper agents included
+- A spending limit per chat ($1 unless you change it): at the limit the chat stops spending and asks whether to go on
 - A Tasks list shows running and ended commands, how each ended, and its output
 - The agent can ask to be woken when a background command prints something, such as a server's ready line or an error
 - A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat

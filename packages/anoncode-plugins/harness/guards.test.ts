@@ -165,6 +165,17 @@ test("looking again and again at running work is refused, though the elapsed tim
   expect(Guards.refusal(Guards.after(guards, "edit", { path: "a.ts" }, false, "", "ok", 5), "shell", look, 10)).toBeUndefined()
 })
 
+test("a harmless command repeated while background work runs is a wait, not a loop", () => {
+  const look = { command: "git ls-remote origin refs/heads/main" }
+  let guards = Guards.fresh()
+  for (let i = 0; i < Guards.REPEAT_LIMIT; i++) guards = Guards.after(guards, "shell", look, false, "", "abc123", i)
+  expect(Guards.refusal(guards, "shell", look, 10, true)).toStartWith(Guards.WAITING)
+  expect(Guards.refusal(guards, "shell", look, 10, false)).toStartWith("Refused: this exact shell call")
+  const build = { command: "cargo build" }
+  for (let i = 0; i < Guards.REPEAT_LIMIT; i++) guards = Guards.after(guards, "shell", build, false, "", "ok", i)
+  expect(Guards.refusal(guards, "shell", build, 10, true)).toStartWith("Refused: this exact shell call")
+})
+
 test("only commands that do nothing but look count as a look", () => {
   const check = (command: string) => Guards.statusCheck("shell", { command })
   for (const command of [
@@ -174,6 +185,7 @@ test("only commands that do nothing but look count as a look", () => {
     "gh api repos/o/r/actions/runs/123 --jq .status",
     "kill -0 991 && echo running || echo done",
     "pgrep -f clothes; date",
+    'git -C /tmp/kit ls-remote origin refs/heads/main 2>&1 | head -1; pgrep -f "git push origin main" >/dev/null && echo "push still running" || echo "push gone"',
     "tail -5 /data/shell/sh_2b6e67434001.out",
   ])
     expect([command, check(command)]).toEqual([command, true])
@@ -186,6 +198,7 @@ test("only commands that do nothing but look count as a look", () => {
     "cargo test; pgrep cargo",
     "ps aux | grep server",
     "tail -5 notes.txt",
+    "git ls-remote origin refs/heads/main",
   ])
     expect([command, check(command)]).toEqual([command, false])
 })
