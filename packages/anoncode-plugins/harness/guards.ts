@@ -107,14 +107,19 @@ export function statusCheck(tool: string, input: unknown) {
   const looks =
     /^(?:ps\b.*\s-?-?p(?:id)?[\s=]*\d|pgrep\b|kill\s+-0\b|gh\s+run\s+(?:list|view)\b|gh\s+pr\s+(?:checks|status)\b|gh\s+api\b.*(?:\/actions\/|check-runs|check-suites|\/status\b)|glab\s+ci\s+(?:status|list|get)\b|(?:cat|tail|head|wc|ls|stat|grep)\b.*(?:\bsh_\w+\.out|\/proc\/\d+))/
   const plumbing = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|sed|cut|sort|tr|test|\[|ps)(?:\s|$)/
-  const parts = value.command
+  const all = parts(value.command)
+  return all.some((part) => looks.test(part)) && all.every((part) => looks.test(part) || plumbing.test(part))
+}
+
+/** The simple commands a command line is made of. */
+function parts(command: string) {
+  return command
     .replace(/\d*>&\d|\d*>\s*\/dev\/null/g, "")
     // Quoted text is an argument: a `|` in a jq filter doesn't start another command.
     .replace(/'[^']*'|"[^"]*"/g, (quoted) => quoted.replace(/[|;&\n]/g, " "))
     .split(/&&|\|\||[;|\n]/)
     .map((part) => part.trim())
     .filter(Boolean)
-  return parts.some((part) => looks.test(part)) && parts.every((part) => looks.test(part) || plumbing.test(part))
 }
 
 /** The chat was woken, or its background work ended: there is something new to look at. */
@@ -134,7 +139,7 @@ export function refusal(guards: State, tool: string, input: unknown, now = Date.
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`
   if (guards.checks && guards.checks.count >= FREE_CHECKS && now - guards.checks.at < CHECK_AGAIN_MS && statusCheck(tool, input))
-    return `${WAITING} You have looked ${guards.checks.count} times, and looking again doesn't make it finish sooner; each look costs the person credits. A command you started with the shell tool wakes you when it ends, so just end your turn now: say in one line what you are waiting for. For a GitHub run, start \`gh run watch <run id> --exit-status\` once with the shell tool's background option, then end your turn; it wakes you when the run ends. If there is other work that doesn't depend on it, do that instead.`
+    return `${WAITING} You have looked ${guards.checks.count} times, and looking again doesn't make it finish sooner; each look costs the person credits. You are woken when it ends: AnonCode watches your background commands, and a process or GitHub run you have looked at. So just end your turn now, saying in one line what you are waiting for. If there is other work that doesn't depend on it, do that instead.`
   // Polling is a cycle too, but its own message says what to do instead, so it is checked first.
   const command = pollingCommand(tool, input)
   if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
@@ -170,12 +175,18 @@ export function after(guards: State, tool: string, input: unknown, failed: boole
   const same = guards.poll?.command === command && guards.poll?.result === outcome
   const poll = command ? { command, count: same ? guards.poll!.count + 1 : 1, result: outcome } : tool === "shell" || tool === "bash" ? undefined : guards.poll
   // Other work in between (an edit, a build) makes a look worth something again.
-  const checks = statusCheck(tool, input) ? { count: (guards.checks?.count ?? 0) + 1, at: now } : WORK.has(tool) ? undefined : guards.checks
+  const checks = statusCheck(tool, input) ? { count: (guards.checks?.count ?? 0) + 1, at: now } : works(tool, input) ? undefined : guards.checks
   return { ...guards, failures, poll, recent, checks }
 }
 
-/** Tools whose use means the agent is getting on with something. */
-const WORK = new Set(["edit", "write", "patch", "shell", "bash", "subagent"])
+/** Whether a call gets on with something: an edit, a helper agent, or a command that does more than read. */
+function works(tool: string, input: unknown) {
+  if (tool !== "shell" && tool !== "bash") return ["edit", "write", "patch", "subagent"].includes(tool)
+  const command = (input as { command?: unknown })?.command
+  if (typeof command !== "string") return false
+  const reads = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|cut|sort|tr|test|\[|sed\s+-n|pwd|whoami|uptime|free|df|du|find|rg|file|which|git\s+(?:status|log|diff|show|branch|rev-parse|remote)|gh\s+(?:run|pr|auth|repo|release)\s+(?:view|list|status|checks)|ps|pgrep|kill\s+-0)(?:\s|$)/
+  return !parts(command).every((part) => reads.test(part))
+}
 
 /**
  * A shell command that sleeps and then checks something: `sleep 5 && curl …`, `cat x; sleep 10`. Returns the command

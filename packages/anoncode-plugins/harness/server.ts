@@ -11,6 +11,7 @@ import { Lessons } from "./lessons"
 import { RepoMap } from "./repomap"
 import { TaskRecord } from "./record"
 import { Turns } from "./turns"
+import { Waits } from "./waits"
 import { Wake } from "./wake"
 
 /**
@@ -80,7 +81,12 @@ export default Plugin.define({
     // Guards: refuse a call that is a repeat that can't help.
     await ctx.tool.hook("execute.before", async (event) => {
       const session = await load(event.sessionID)
-      const reason = Guards.refusal(session.guards, event.tool, event.input)
+      const refused = Guards.refusal(session.guards, event.tool, event.input)
+      // What it waits for may have ended since its last look: then this look is worth it.
+      const target = refused?.startsWith(Guards.WAITING) ? Bridge.awaiting(event.sessionID) : undefined
+      const over = target !== undefined && (await Waits.running(target, folderOf(event.sessionID))) === false
+      if (over) Bridge.setAwaiting(event.sessionID, undefined)
+      const reason = over ? undefined : refused
       if (!reason) {
         session.refusals = 0
         // Leases: an edit to a file another agent in this folder is editing right now is refused. Not counted as a
@@ -94,21 +100,21 @@ export default Plugin.define({
       }
       if (reason.startsWith("Refused once:")) session.guards = { ...session.guards, screenWarned: Guards.callSignature(event.tool, event.input) }
       session.refusals++
-      const waiting = reason.startsWith(Guards.WAITING)
+      // A helper agent isn't paused: its caller waits for its answer.
+      const helper = Bridge.sessionInfo(event.sessionID)?.parentID !== undefined
+      const waiting = reason.startsWith(Guards.WAITING) && !helper
       if (session.refusals >= (waiting ? MAX_WAITING_REFUSALS : MAX_REFUSALS)) {
         session.refusals = 0
         const stopped = waiting ? Turns.PAUSED : Turns.STUCK
-        if (waiting) paused.add(event.sessionID)
-        Bridge.setStuck(event.sessionID, stopped)
+        if (waiting) Bridge.setPaused(event.sessionID, true)
+        else Bridge.setStuck(event.sessionID, stopped)
         // After this call's refusal is delivered, not from inside the hook that is still running it.
         setTimeout(() => void ctx.session.interrupt({ sessionID: event.sessionID, resume: false }).catch(() => undefined), 0)
         throw new Error(`${reason}\n\n${stopped}`)
       }
-      throw new Error(reason)
+      throw new Error(helper && reason.startsWith(Guards.WAITING) ? Turns.HELPER_WAITING : reason)
     })
 
-    // Chats paused for looking again and again at running work, until their stop comes through.
-    const paused = new Set<string>()
     // Background commands still running, and the chat each belongs to.
     const running = new Map<string, Wake.Background & { kind: "shell" }>()
 
@@ -135,6 +141,20 @@ export default Plugin.define({
       const background = failed ? undefined : (event.result.output as { status?: unknown; shellID?: unknown } | undefined)
       if (background?.status === "running" && typeof background.shellID === "string")
         running.set(background.shellID, { kind: "shell", sessionID: event.sessionID, shellID: background.shellID, command: String((event.input as { command?: unknown })?.command ?? "") })
+      // Something outside AnonCode it looked at and that still runs: watched from here on, so it needn't look again.
+      if (Guards.statusCheck(event.tool, event.input) && event.tool !== "read") {
+        const { sessionID } = event
+        void Waits.find(String((event.input as { command?: unknown }).command), folderOf(sessionID))
+          .then((found) => {
+            const target = found === "over" ? undefined : found
+            Bridge.setAwaiting(sessionID, target)
+            // It has ended, so the looks spent waiting for it no longer count.
+            if (found === "over") session.guards = Guards.woken(session.guards)
+            const watch = watches.get(sessionID)
+            if (target && watch?.promised) watches.set(sessionID, Wake.outside(watch, target))
+          })
+          .catch((error) => console.warn("[anoncode-harness] could not watch outside work", error))
+      }
       for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(folderOf(event.sessionID), file))
       if (!failed && Compact.REFETCHABLE.has(event.tool)) session.guards = Guards.refetchable(session.guards)
       if (event.tool === "read" && !failed) {
@@ -208,8 +228,24 @@ export default Plugin.define({
     const ended = (workKey: string) => {
       for (const [sessionID, watch] of watches) watches.set(sessionID, Wake.ended(watch, workKey, Date.now()))
     }
+    /** A new watch for an idle chat, with the outside work it waits on. */
+    const watchFor = (sessionID: string, watch: Wake.Watch) => {
+      const target = watch.promised ? Bridge.awaiting(sessionID) : undefined
+      watches.set(sessionID, target ? Wake.outside(watch, target) : watch)
+    }
+    const polled = new Map<string, number>()
+    const pollOutside = async (sessionID: string, watch: Wake.Watch) => {
+      const target = Bridge.awaiting(sessionID)
+      if (!target || !watch.pending.some((item) => item.key === target.key)) return
+      if (Date.now() - (polled.get(sessionID) ?? 0) < Waits.EVERY_MS[target.kind] - 500) return
+      polled.set(sessionID, Date.now())
+      if ((await Waits.running(target, folderOf(sessionID))) !== false) return
+      const now = watches.get(sessionID)
+      if (now) watches.set(sessionID, Wake.ended(now, target.key, Date.now()))
+    }
     const tick = setInterval(() => {
       for (const [sessionID, watch] of watches) {
+        void pollOutside(sessionID, watch).catch((error) => console.warn("[anoncode-harness] outside work check failed", error))
         const due = Wake.due(watch, Date.now())
         if (!due) continue
         watches.set(sessionID, { ...watch, sent: { ...watch.sent, [due.kind]: true } })
@@ -225,13 +261,16 @@ export default Plugin.define({
     await ctx.session.hook("experimental.idle", async (event) => {
       // The turn ended: the files it was editing are free for the other agents.
       Leases.release(Bridge.leases(), event.sessionID)
-      if (Bridge.loopActive(event.sessionID)) return
       const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
       const session = await load(event.sessionID)
       const turn = Turns.currentTurn(messages)
       if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false, refused: false, waits: 0 }
-      // The wake-up watch: reminded if it waits for something that never wakes it.
-      watches.set(event.sessionID, Wake.start(Date.now(), event.sessionID, event.background as readonly Wake.Background[], lastReply(messages), session.nudges.waits))
+      // A loop drives its chat itself, except while the chat waits on outside work, which the loop leaves to the watch.
+      if (Bridge.loopActive(event.sessionID) && !(Bridge.awaiting(event.sessionID) && Wake.promises(Turns.lastReply(messages)))) return
+      // The wake-up watch: reminded if it waits for something that never wakes it. Not a helper agent: it has reported
+      // to its caller, and nobody would read what it did after that.
+      if (Bridge.sessionInfo(event.sessionID)?.parentID === undefined) watchFor(event.sessionID, Wake.start(Date.now(), event.sessionID, event.background as readonly Wake.Background[], Turns.lastReply(messages), session.nudges.waits))
+      if (Bridge.loopActive(event.sessionID) || watches.get(event.sessionID)?.pending.some((item) => item.outside)) return
       if (event.background.some((work) => work.sessionID === event.sessionID)) return
       if (!turn.userID) return
       const end = Turns.ending(turn.after)
@@ -249,7 +288,8 @@ export default Plugin.define({
         session.nudges.report = true
         return void (await nudge(Turns.NO_REPORT))
       }
-      if (end.asks || session.nudges.open || end.tools === 0) return
+      // One that says it is waiting knows its work is open: the watch reminds it.
+      if (end.asks || session.nudges.open || end.tools === 0 || watches.get(event.sessionID)?.promised) return
       const open = [
         ...Bridge.goals(event.sessionID).filter((goal) => !goal.met).map((goal) => goal.text),
         ...TaskRecord.visible(session.record).filter((fact) => fact.kind === "todo" && !fact.ok).map((fact) => fact.text),
@@ -381,10 +421,15 @@ export default Plugin.define({
         if (event.type === "session.execution.started" || event.type === "session.step.started" || event.type === "session.execution.interrupted") {
           watches.delete(event.data.sessionID)
           const session = sessions.get(event.data.sessionID)
-          if (session && event.type === "session.execution.started") session.guards = Guards.woken(session.guards)
+          if (event.type === "session.execution.started") {
+            if (session) session.guards = Guards.woken(session.guards)
+            Bridge.setPaused(event.data.sessionID, false)
+            Bridge.setAwaiting(event.data.sessionID, undefined)
+            polled.delete(event.data.sessionID)
+          }
           // Paused by the harness, not by the person: it still waits, so it is still watched.
-          if (event.type === "session.execution.interrupted" && paused.delete(event.data.sessionID))
-            watches.set(event.data.sessionID, { ...Wake.start(Date.now(), event.data.sessionID, [...running.values()], "", 1), promised: true })
+          if (event.type === "session.execution.interrupted" && Bridge.isPaused(event.data.sessionID))
+            watchFor(event.data.sessionID, { ...Wake.start(Date.now(), event.data.sessionID, [...running.values()], "", 1), promised: true })
           continue
         }
         // A helper agent's chat finished: its parent's wait on it is over.
@@ -471,11 +516,4 @@ function stableText(value: unknown) {
   } catch {
     return ""
   }
-}
-
-/** The text of the last reply, to see whether it promises to carry on later. */
-function lastReply(messages: readonly Turns.TurnMessage[]) {
-  const reply = messages.findLast((message) => message.type === "assistant")
-  if (!reply) return ""
-  return reply.text ?? (reply.content ?? []).flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n")
 }

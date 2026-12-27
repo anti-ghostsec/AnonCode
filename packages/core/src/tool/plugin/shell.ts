@@ -6,7 +6,7 @@ import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
 import { Deferred, Duration, Effect, Fiber, Schema, Scope } from "effect"
-import { statSync } from "node:fs"
+import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs"
 import { Environment } from "../../environment/index.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
@@ -122,6 +122,33 @@ const movedResult = (why: "slow" | "silent", elapsed: number, shellID: string, p
   truncated: false,
   status: "running" as const,
 })
+
+// Whether a process in the group listens on a TCP port. Only Linux tells it this way; elsewhere it is never known.
+const serving = (group: number) => {
+  try {
+    const listening = new Set(
+      ["/proc/net/tcp", "/proc/net/tcp6"]
+        .filter((file) => existsSync(file))
+        .flatMap((file) => readFileSync(file, "utf8").split("\n").slice(1))
+        .map((line) => line.trim().split(/\s+/))
+        .flatMap((fields) => (fields[3] === "0A" && fields[9] ? [`socket:[${fields[9]}]`] : [])),
+    )
+    return readdirSync("/proc")
+      .filter((name) => /^\d+$/.test(name))
+      .some((pid) => {
+        try {
+          const stat = readFileSync(`/proc/${pid}/stat`, "utf8")
+          if (Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[2]) !== group) return false
+          return readdirSync(`/proc/${pid}/fd`).some((fd) => listening.has(readlinkSync(`/proc/${pid}/fd/${fd}`)))
+        } catch {
+          // It ended meanwhile, or isn't ours to look into.
+          return false
+        }
+      })
+  } catch {
+    return false
+  }
+}
 
 const minutes = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / 1000)} seconds`)
 
@@ -240,6 +267,11 @@ export const Plugin = {
             last = bytes
             quietSince = now
             told = 0
+            continue
+          }
+          // A server waiting for connections is quiet because nobody has called it.
+          if (info.pid !== undefined && now - quietSince >= QUIET_NOTICE_MS[0] && serving(info.pid)) {
+            quietSince = now
             continue
           }
           const quiet = now - quietSince

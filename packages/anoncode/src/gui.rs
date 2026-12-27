@@ -364,6 +364,18 @@ fn text(v: &Value, key: &str) -> String {
 /// was typed come first, then names that only contain it.
 /// The reply a suggestion is asked for: the chat's latest reply, once the
 /// turn has ended normally. None while the agent works or after a stop.
+/// How the harness begins a refused look at work still running (guards.ts).
+const WAITING: &str = "Refused: it is still running.";
+
+/// Whether the harness paused the chat because it only has to wait: the
+/// last thing before the stop was a refused look at running work.
+fn paused(messages: &[Value]) -> bool {
+    let mut back = messages.iter().rev().skip_while(|m| m["type"] == "synthetic");
+    let stopped = back.next().is_some_and(|m| m["type"] == "idle" && m["outcome"] == "interrupted");
+    let refused = back.find(|m| m["type"] == "assistant").and_then(|m| m["content"].as_array()?.last()).is_some_and(|p| p["state"]["error"]["message"].as_str().is_some_and(|e| e.contains("Paused: this chat")));
+    stopped && refused
+}
+
 /// The text of the agent's last reply.
 fn last_reply(messages: &[Value]) -> String {
     let Some(reply) = messages.iter().rev().find(|m| m["type"] == "assistant") else { return String::new() };
@@ -2122,6 +2134,12 @@ impl App {
                         ui.vertical_centered(|ui| ui.label(RichText::new(if tab.session().is_empty() { "A new chat. Type below to start." } else { "…" }).weak()));
                     }
                     for (i, m) in tab.messages.iter().enumerate() {
+                        // Stopped by the harness only until what it waits for ends.
+                        if m["type"] == "idle" && paused(&tab.messages[..=i]) {
+                            ui.label(RichText::new("Paused until what it's waiting for ends.").weak().small());
+                            ui.add_space(6.0);
+                            continue;
+                        }
                         ui.push_id(i, |ui| message(ui, m, &tab.live));
                     }
                     // A reply streaming before its message is stored.
@@ -2171,13 +2189,13 @@ impl App {
                 }
                 // Idle and waiting: say what for, and offer to wake it by hand.
                 let idle = !tab.working() && !tab.messages.is_empty();
-                let promised = idle && others.is_empty() && suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages));
+                let promised = idle && others.is_empty() && (paused(&tab.messages) || suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages)));
                 let mut wake_now = false;
                 if promised {
                     ui.group(|ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("The agent said it would carry on once something finishes, but nothing of its own is running, so nothing will wake it. It gets one wake-up check shortly, then one every 30 minutes.").small());
+                            ui.label(RichText::new("The agent is waiting for something to finish. If AnonCode can see it end (a process or a GitHub run), it wakes the agent then; otherwise the agent checks in every 30 minutes. Waiting uses no credits.").small());
                             wake_now = ui.small_button("Wake it now").clicked();
                         });
                     });
@@ -3348,13 +3366,16 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
     let input = &state["input"];
     // The most telling argument, for the one-line summary.
     let hint = ["path", "command", "pattern", "query", "url", "description"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+    // A look at running work that was turned down: the agent has to wait, nothing went wrong.
+    let waits = status == "error" && state["error"]["message"].as_str().is_some_and(|e| e.contains(WAITING));
     let mark = match status {
         "completed" => "done",
+        "error" if waits => "skipped: still running",
         "error" => "failed",
         _ => "running",
     };
     let title = format!("{} {}  ({mark})", text(part, "name"), clip(hint, 80));
-    let color = if status == "error" { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+    let color = if status == "error" && !waits { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
     // A command still running: how long it has run, what it has printed so
     // far and a stop button, under its name and outside the fold.
     let shell_id = state["metadata"]["shellID"].as_str().or(part["metadata"]["shellID"].as_str()).unwrap_or("");
@@ -4215,6 +4236,15 @@ mod question_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
+
+    #[test]
+    fn a_chat_paused_to_wait_is_told_from_one_the_person_stopped() {
+        let refused = json!({ "type": "assistant", "content": [{ "type": "tool", "state": { "status": "error", "error": { "message": format!("{WAITING} … Paused: this chat kept checking") } } }] });
+        let stopped = json!({ "type": "idle", "outcome": "interrupted" });
+        assert!(paused(&[refused.clone(), stopped.clone()]));
+        assert!(!paused(&[json!({ "type": "assistant", "content": [{ "type": "text", "text": "Working" }] }), stopped]));
+        assert!(!paused(&[refused]));
+    }
 
     #[test]
     fn a_reply_that_waits_for_something_is_recognised() {

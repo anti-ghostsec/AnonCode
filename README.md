@@ -19,7 +19,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - After each turn a suggested next message waits grey in the message box; Tab puts it in
 - Running commands show their output as it comes and how long they have run, with a stop button on each; ones moved to the background are listed above the message box
 - A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat
-- An agent waiting on a test or build can't burn credits checking on it over and over: after two looks it has to wait, and it is woken when the work ends
+- An agent waiting on a test or build can't burn credits checking on it over and over: after two looks it has to wait. AnonCode watches the command, process or GitHub run itself, without using the model, and wakes the agent when it ends
 - Screenshots and renders the agent looks at show in the chat as pictures; click one to see it full size. The agent renders headless first (the project's own render-to-file, headless Chrome, a private virtual display) and is stopped once before capturing your real screen
 - A chat that ends its turn to wait for something is watched: if the wake-up never comes, or it promised to carry on with nothing running, it gets a wake-up check, and the window shows what it is waiting for with a button to wake it now. A background command that prints nothing for 20 minutes is reported to the agent, again at an hour, and stopped at two
 - Misspelled words in the message box are underlined; right-click one to pick the spelling you meant

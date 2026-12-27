@@ -11,6 +11,7 @@ export * as Bridge from "./bridge"
  */
 import type { Leases } from "./leases"
 import type { TaskRecord } from "./record"
+import type { Waits } from "./waits"
 
 export type Goal = { text: string; check: string; met: boolean }
 
@@ -20,6 +21,10 @@ type Shared = {
   records: Map<string, TaskRecord.State>
   finished: ((sessionID: string, task: string) => void)[]
   stuck: Map<string, string>
+  /** Chats the harness paused because they only have to wait: not stopped for good, they are woken. */
+  paused: Set<string>
+  /** Work started outside AnonCode that a chat last looked at and that was still running. */
+  awaiting: Map<string, Waits.Target>
   /** File leases, by absolute path. */
   leases: Leases.Table
   /** Each known session's parent (if a subagent), its label, and its folder. */
@@ -33,11 +38,15 @@ const shared: Shared = (holder.__anoncodeHarness ??= {
   records: new Map(),
   finished: [],
   stuck: new Map(),
+  paused: new Set(),
+  awaiting: new Map(),
   leases: new Map(),
   sessions: new Map(),
 })
 // An older process-wide object (a plugin reloaded) may lack the newer fields.
 shared.leases ??= new Map()
+shared.paused ??= new Set()
+shared.awaiting ??= new Map()
 shared.sessions ??= new Map()
 
 export const goals = (sessionID: string) => shared.goals.get(sessionID) ?? []
@@ -67,6 +76,14 @@ export const takeStuck = (sessionID: string) => {
   shared.stuck.delete(sessionID)
   return reason
 }
+
+/** The harness paused this chat until what it waits for ends. A loop on it carries on when it is woken. */
+export const isPaused = (sessionID: string) => shared.paused.has(sessionID)
+export const setPaused = (sessionID: string, paused: boolean) => (paused ? shared.paused.add(sessionID) : shared.paused.delete(sessionID))
+
+export const awaiting = (sessionID: string) => shared.awaiting.get(sessionID)
+export const setAwaiting = (sessionID: string, target: Waits.Target | undefined) =>
+  target ? shared.awaiting.set(sessionID, target) : shared.awaiting.delete(sessionID)
 
 export const leases = () => shared.leases
 

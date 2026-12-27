@@ -72,10 +72,13 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   a literal) is refused, since commands show in the chat and the process list.
 - **Looking at running work.** `ps -p`, `pgrep`, `kill -0`, `gh run view`, `gh pr checks` and the like, or
   reading a background command's output file, are let through twice each time the chat is woken, however
-  the answer changes (an elapsed time always does). More are refused for 30 minutes, or until its
-  background work ends or it does other work, and a chat that keeps trying is paused: its background
-  command wakes it when it ends, or a wake-up check does after 30 minutes. Commands that block until
-  the end (`gh run watch`) are allowed.
+  the answer changes (an elapsed time always does). More are refused for 30 minutes, or until the work
+  ends or the agent does something that isn't just reading, and a chat that keeps trying is paused. A
+  loop on a paused chat carries on when it is woken. Commands that block until the end (`gh run watch`)
+  are allowed.
+- **Watching outside work.** A process (by PID) or GitHub run the agent has looked at, and that it then
+  waits for, is watched by the harness itself: a process every 5 seconds, a run every minute with
+  `gh run view`. That takes no model calls, and the chat is woken when it ends.
 - **Screen captures.** A command that captures the person's real screen (`ffmpeg -f x11grab`,
   `import -window root`, scrot, grim, ImageGrab and the like) is refused once with the headless ways to
   make the picture instead. Inside `xvfb-run` or `Xvfb` it is allowed, and the same command run again
@@ -87,6 +90,7 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   seconds; if the chat answers with the same promise, the next one comes after 30 minutes), and after 30 minutes of waiting on work that is still running. Anything that starts the
   chat again ends the watch. Separately, the shell tool reports a background command that has printed
   nothing for 20 minutes, again at 60, and stops it at 120; new output starts the count over.
+  A command that listens on a TCP port is a server, not stuck, and is left alone.
   Killing processes by a name the agent runs under (`pkill bun`, `killall node`) is refused,
   since it would end the session. A file read again unchanged is answered with a one-line
   notice once. Three refused calls in a row stop the turn; a loop then pauses with that reason.

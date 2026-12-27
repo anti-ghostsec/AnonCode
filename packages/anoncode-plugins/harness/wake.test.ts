@@ -48,3 +48,17 @@ test("a chat that answers a reminder with another promise is not reminded again 
   expect(Wake.due(again, 10 * Wake.EMPTY_PROMISE_MS)).toBeUndefined()
   expect(Wake.due(again, Wake.REMIND_AGAIN_MS)?.kind).toBe("empty")
 })
+
+test("outside work that ends wakes the chat, even beside a server that keeps running", () => {
+  const server = { ...shell("a"), command: "bun run dev" }
+  let watch = Wake.outside(Wake.start(0, "s1", [server], "I'll push once it finishes."), { key: "run:7", label: "GitHub run 7" })
+  watch = Wake.ended(watch, "run:7", 60_000)
+  expect(Wake.due(watch, 60_000 + Wake.OUTSIDE_MS - 1)).toBeUndefined()
+  expect(Wake.due(watch, 60_000 + Wake.OUTSIDE_MS)?.text).toContain("GitHub run 7")
+  expect(Wake.due({ ...watch, sent: { outside: true } }, 10 * Wake.LONG_WAIT_MS)).toBeUndefined()
+})
+
+test("a server left running is no reason to check in", () => {
+  const watch = Wake.start(0, "s1", [{ ...shell("a"), command: "bun run dev" }], "The server is up.")
+  expect(Wake.due(watch, 10 * Wake.LONG_WAIT_MS)).toBeUndefined()
+})

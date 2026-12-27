@@ -2,6 +2,7 @@ import { Plugin } from "@opencode/plugin"
 import { Bridge } from "../harness/bridge"
 import { TaskRecord } from "../harness/record"
 import { Turns } from "../harness/turns"
+import { Wake } from "../harness/wake"
 import { duration, takeDuration } from "./duration"
 import { Plan } from "./plan"
 import { Definition, type State as LoopState } from "./rpc"
@@ -563,6 +564,12 @@ export default Plugin.define({
         )
       )
         return
+      // It ended its turn to wait for a process or GitHub run the harness watches: reviewing it now would only send it
+      // back to look. The harness wakes it when that ends, and the next idle reviews what it did then.
+      if (Bridge.awaiting(sessionID) && Wake.promises(Turns.lastReply(await turnSinceLoopMessage(sessionID, state.id)))) {
+        clearTimer(sessionID)
+        return
+      }
       if (state.rounds >= state.maxRounds) {
         await settle(sessionID, state, "paused", `Reached the limit of ${state.maxRounds} rounds`)
         return
@@ -903,6 +910,11 @@ export default Plugin.define({
             continue
           }
           if (event.type === "session.execution.interrupted" && event.data.reason === "shutdown") continue
+          // Paused by the harness only until what it waits for ends: the loop goes on then.
+          if (event.type === "session.execution.interrupted" && Bridge.isPaused(sessionID)) {
+            clearTimer(sessionID)
+            continue
+          }
           const reason =
             event.type === "session.execution.failed"
               ? `The session failed: ${event.data.error.message}`

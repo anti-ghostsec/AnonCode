@@ -155,6 +155,10 @@ test("looking again and again at running work is refused, though the elapsed tim
   expect(Guards.refusal(guards, "shell", look, 10)).toStartWith(Guards.WAITING)
   // Another way of looking doesn't get round it.
   expect(Guards.refusal(guards, "shell", { command: "gh run view 12 --json status" }, 10)).toStartWith(Guards.WAITING)
+  // Nor does reading something harmless in between.
+  const idle = Guards.after(guards, "shell", { command: "git status && ls -l" }, false, "", "clean", 5)
+  expect(Guards.refusal(idle, "shell", look, 10)).toStartWith(Guards.WAITING)
+  expect(Guards.refusal(Guards.after(guards, "shell", { command: "cargo build" }, false, "", "ok", 5), "shell", look, 10)).toBeUndefined()
   // Half an hour later, once woken, or after other work, it may look again.
   expect(Guards.refusal(guards, "shell", look, 1 + Guards.CHECK_AGAIN_MS)).toBeUndefined()
   expect(Guards.refusal(Guards.woken(guards), "shell", look, 10)).toBeUndefined()

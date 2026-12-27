@@ -253,7 +253,9 @@ mod tests {
 
     fn call(path: &std::path::Path, auth: &str, body: &str) -> (u16, Value) {
         let mut s = UnixStream::connect(path).unwrap();
-        write!(s, "POST /open HTTP/1.1\r\nhost: x\r\nauthorization: {auth}\r\ncontent-length: {}\r\n\r\n{body}", body.len()).unwrap();
+        // In one write: a wrong token is answered, and the socket closed, without waiting for the body.
+        let request = format!("POST /open HTTP/1.1\r\nhost: x\r\nauthorization: {auth}\r\ncontent-length: {}\r\n\r\n{body}", body.len());
+        s.write_all(request.as_bytes()).unwrap();
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
         let status = text.split_whitespace().nth(1).unwrap().parse().unwrap();

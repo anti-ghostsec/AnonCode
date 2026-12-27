@@ -237,7 +237,7 @@ pub const DEFAULT_INSTRUCTIONS: &str = "# Git
 - Your commands have no terminal and no keyboard. Anything that waits for a password, a passphrase, a yes/no or a login waits forever: pass the flag that answers it (`-y`, `--yes`, `--batch`, `--non-interactive`) or tell the person what to run themselves.
 - Run one step per command when a step can hang (network, git fetch or push, installs), so you can see which one did. Give slow ones a `timeout` or run them in the background.
 - A command that runs long or prints nothing for a minute is moved to the background and you are told. Read what it printed; if it is stuck, stop it and try another way instead of starting it again.
-- Don't keep checking on something that is still running: every check costs the person credits and none makes it finish sooner. A command in the background wakes you when it ends, so say what you are waiting for and end your turn. For a GitHub run, start `gh run watch <run id> --exit-status` once in the background and end your turn.
+- Don't keep checking on something that is still running: every check costs the person credits and none makes it finish sooner. A command in the background wakes you when it ends, so say what you are waiting for and end your turn. A process or GitHub run you have looked at once is watched for you the same way.
 
 # Pictures of what you build
 - Never capture the person's real screen (`ffmpeg -f x11grab`, `import -window root`, scrot, gnome-screenshot, ImageGrab). It shows their private windows, and their desktop may stop to ask them to allow it. Only do it when they ask for a picture of their own screen.

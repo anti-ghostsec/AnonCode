@@ -23,6 +23,13 @@ export function currentTurn(messages: readonly TurnMessage[]) {
   return { userID: start === -1 ? undefined : messages[start]?.id, after: start === -1 ? messages : messages.slice(start + 1) }
 }
 
+/** The text of the last reply, to see whether it promises to carry on later. */
+export function lastReply(messages: readonly TurnMessage[]) {
+  const reply = messages.findLast((message) => message.type === "assistant")
+  if (!reply) return ""
+  return reply.text ?? (reply.content ?? []).flatMap((part) => (part.type === "text" && part.text ? [part.text] : [])).join("\n")
+}
+
 export type Ending = {
   /** The last assistant message thought and stopped: no text and no tool call. */
   thinkingOnly: boolean
@@ -65,7 +72,10 @@ export const THOUGHT_TOO_LONG = `Your thinking used up the whole reply before yo
 
 export const NO_REPORT = `You ran several tools this turn and ended without saying anything. Tell the user what you found and did, in a few lines, and what is left if anything.`
 
-export const PAUSED = `Paused: this chat kept checking on something that is still running. It is woken when its background work ends, and otherwise looks again in 30 minutes. You can also write to it at any time.`
+/** For a helper agent, whose caller waits for its answer: it can't wait, so it reports. */
+export const HELPER_WAITING = `Refused: it is still running. Looking again doesn't make it finish sooner. You are a helper agent and your caller is waiting for your answer, so don't wait for it either: finish now with what you know, and say that it was still running.`
+
+export const PAUSED = `Paused: this chat kept checking on something that is still running. It is woken when that ends, and otherwise checks in every 30 minutes. You can also write to it at any time.`
 
 export const STUCK = `Stopped: the last three tool calls were all refused as repeats that can't help, and the model kept sending them. Look at what is failing, or give the task to a stronger model.`
 
