@@ -82,8 +82,8 @@ export default Plugin.define({
     await ctx.tool.hook("execute.before", async (event) => {
       const session = await load(event.sessionID)
       // A server runs until it is stopped, so nothing is waited for there.
-      const busy = [...running.values()].some((work) => work.sessionID === event.sessionID && !Wake.SERVER.test(work.command))
-      const refused = Guards.refusal(session.guards, event.tool, event.input, Date.now(), busy)
+      const own = [...running.values()].filter((work) => work.sessionID === event.sessionID && !Wake.SERVER.test(work.command))
+      const refused = Guards.duplicate(event.tool, event.input, own) ?? Guards.refusal(session.guards, event.tool, event.input, Date.now(), own.length > 0)
       // What it waits for may have ended since its last look: then this look is worth it.
       const target = refused?.startsWith(Guards.WAITING) ? Bridge.awaiting(event.sessionID) : undefined
       const over = target !== undefined && (await Waits.running(target, folderOf(event.sessionID))) === false
@@ -118,7 +118,7 @@ export default Plugin.define({
     })
 
     // Background commands still running, and the chat each belongs to.
-    const running = new Map<string, Wake.Background & { kind: "shell" }>()
+    const running = new Map<string, Wake.Background & { kind: "shell"; workdir?: unknown; pid?: number; since: number }>()
 
     // Every result: the record, the guards, and the re-read skip.
     await ctx.tool.hook("execute.after", async (event) => {
@@ -140,9 +140,9 @@ export default Plugin.define({
       // What a call returned, so a check whose answer keeps changing (a download's progress) isn't taken for a loop.
       const output = failed ? undefined : (text ?? stableText(event.result.output))
       session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited, output)
-      const background = failed ? undefined : (event.result.output as { status?: unknown; shellID?: unknown } | undefined)
+      const background = failed ? undefined : (event.result.output as { status?: unknown; shellID?: unknown; pid?: number } | undefined)
       if (background?.status === "running" && typeof background.shellID === "string")
-        running.set(background.shellID, { kind: "shell", sessionID: event.sessionID, shellID: background.shellID, command: String((event.input as { command?: unknown })?.command ?? "") })
+        running.set(background.shellID, { kind: "shell", sessionID: event.sessionID, shellID: background.shellID, command: String((event.input as { command?: unknown })?.command ?? ""), workdir: (event.input as { workdir?: unknown })?.workdir, pid: background.pid, since: Date.now() })
       // Something outside AnonCode it looked at and that still runs: watched from here on, so it needn't look again.
       if (Guards.statusCheck(event.tool, event.input) && event.tool !== "read") {
         const { sessionID } = event

@@ -86,6 +86,9 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
 - **Spending limit.** Before each request to the model the server adds up what the chat has cost, with
   its helper agents and reviewers. At the limit in Settings the request waits and you are asked: spend as
   much again, no limit for this chat, or stop. It goes by listed prices, so a model without any isn't limited.
+- **Heavy commands.** The agent's commands run at a lower priority than your own programs, so a test that
+  uses every core leaves the desktop usable. A command whose work the chat already has running in the
+  background (the same tests in the same folder, however the output is filtered) isn't started again.
 - **Wake-up watch.** When a chat goes idle the harness notes what of its own is still running in the
   background and whether its last reply promises to carry on later. It sends one "Wake-up check" when
   that work has ended but the chat wasn't woken within 45 seconds (a wake-up can be lost, for example

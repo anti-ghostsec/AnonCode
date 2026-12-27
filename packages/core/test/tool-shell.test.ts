@@ -1,3 +1,4 @@
+import { getPriority } from "node:os"
 import fs from "fs/promises"
 import { realpathSync, watch } from "node:fs"
 import os from "os"
@@ -1541,6 +1542,22 @@ describe("ShellTool", () => {
             ])
           }),
         ),
+      )
+    }),
+  )
+
+  const linux = process.platform === "linux" ? it.live : it.live.skip
+  linux("runs commands, and what they start, below the person's own programs", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          // On top of this test's own priority, up to the lowest there is.
+          const lower = Math.min(getPriority() + 10, 19)
+          const command = `cut -d " " -f 19 /proc/self/stat | cat; sleep 1.5; cat /proc/self/autogroup`
+          const settled = yield* executeTool(registry, call({ command }))
+          expect(settled.content?.[0]).toMatchObject({ type: "text", text: expect.stringMatching(new RegExp(`^${lower}\\n/autogroup-\\d+ nice 10`)) })
+        }),
       )
     }),
   )

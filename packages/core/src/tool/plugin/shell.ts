@@ -96,6 +96,8 @@ const Output = Schema.Struct({
   ...StructuredOutput.fields,
   output: Schema.String,
   status: Schema.optionalKey(Schema.Literals(["completed", "running"])),
+  // The process group of a command still running, to stop it by.
+  pid: Schema.optionalKey(Schema.Number),
 })
 
 type Output = typeof Output.Type
@@ -130,12 +132,13 @@ const movedResult = (why: "slow" | "silent" | "message", elapsed: number, shellI
       ? []
       : [
     "Commands here have no terminal and no keyboard: one that waits for a password, a passphrase, a yes/no or a login never gets an answer. Network transfers can also stall.",
-    `If it should have finished by now, stop it${pid ? ` with \`kill -- -${pid}\`` : ""} and do it another way: for git, check \`gh auth status\` and the remote, and never put a token in a command. If it is only slow (a build, a big download), leave it: you will be told when it ends.`,
+    `If it should have finished by now, stop it${pid ? ` with \`kill -- -${pid}\`` : ""} and do it another way: for git, check \`gh auth status\` and the remote, and never put a token in a command. If it is only slow (a build, a big download), leave it and don't start it again: you will be told when it ends.`,
         ]),
   ].join("\n\n"),
   shellID,
   truncated: false,
   status: "running" as const,
+  ...(pid === undefined ? {} : { pid }),
 })
 
 // Whether a process in the group listens on a TCP port. Only Linux tells it this way; elsewhere it is never known.
@@ -201,11 +204,12 @@ const quietNotice = (command: string, quiet: number, shellID: string, pid: numbe
     `If it stays silent for ${minutes(QUIET_STOP_MS)} in all it is stopped for you.`,
   ].join(" ")
 
-const backgroundResult = (shellID: string, file: string) => ({
+const backgroundResult = (shellID: string, file: string, pid: number | undefined) => ({
   output: `Command moved to the background (shell ID: ${shellID}).\nOutput is streaming to: ${file}`,
   shellID,
   truncated: false,
   status: "running" as const,
+  ...(pid === undefined ? {} : { pid }),
 })
 
 export const Plugin = {
@@ -464,7 +468,7 @@ export const Plugin = {
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
                 yield* watchQuiet(context.sessionID, info)
                 yield* watchOutput(context.sessionID, info, input.wake_on ?? [])
-                return backgroundResult(info.id, info.file)
+                return backgroundResult(info.id, info.file, info.pid)
               }
 
               // Watches the command while the turn waits on it: one that is slow (with no
@@ -519,7 +523,7 @@ export const Plugin = {
                   )
                   return movedResult(why, Date.now() - started, info.id, info.pid, tail)
                 }
-                return backgroundResult(info.id, info.file)
+                return backgroundResult(info.id, info.file, info.pid)
               }
               if (result?.info.status === "error")
                 return yield* Effect.fail(new Error(result.info.error ?? "Command failed"))

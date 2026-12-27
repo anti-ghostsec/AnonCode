@@ -176,6 +176,23 @@ test("a harmless command repeated while background work runs is a wait, not a lo
   expect(Guards.refusal(guards, "shell", build, 10, true)).toStartWith("Refused: this exact shell call")
 })
 
+test("the same work isn't started again while it runs, however its output is filtered", () => {
+  const first = 'cd /tmp/kit && cargo test --test standing --test clothes 2>&1 | grep -E "^test |test result|scold|DISOBEYED"'
+  const running = [{ command: first }]
+  const shell = (command: string, workdir?: string) => Guards.duplicate("shell", { command, workdir }, running)
+  expect(shell('cd /tmp/kit && cargo test --test standing --test clothes 2>&1 | grep -E "^test |^error" | tail -40')).toStartWith(Guards.WAITING)
+  expect(shell("cd /tmp/kit && cargo test --test standing --test clothes > out.txt 2>&1; tail -5 out.txt")).toStartWith(Guards.WAITING)
+  // Other tests, another folder, or only looking are not the same work.
+  expect(shell("cd /tmp/kit && cargo test --test fuzz 2>&1 | tail")).toBeUndefined()
+  expect(shell("cd /tmp/other && cargo test --test standing --test clothes 2>&1 | tail")).toBeUndefined()
+  expect(shell("cargo test --test standing --test clothes", "/tmp/other")).toBeUndefined()
+  expect(shell("cd /tmp/kit && ls")).toBeUndefined()
+  expect(Guards.duplicate("shell", { command: first }, [])).toBeUndefined()
+  const told = Guards.duplicate("shell", { command: first }, [{ command: first, pid: 4321, since: 0 }], 11 * 60_000)
+  expect(told).toContain("11 min ago")
+  expect(told).toContain("kill -- -4321")
+})
+
 test("only commands that do nothing but look count as a look", () => {
   const check = (command: string) => Guards.statusCheck("shell", { command })
   for (const command of [
