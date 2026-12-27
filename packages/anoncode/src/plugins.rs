@@ -238,6 +238,14 @@ pub const DEFAULT_INSTRUCTIONS: &str = "# Git
 - Run one step per command when a step can hang (network, git fetch or push, installs), so you can see which one did. Give slow ones a `timeout` or run them in the background.
 - A command that runs long or prints nothing for a minute is moved to the background and you are told. Read what it printed; if it is stuck, stop it and try another way instead of starting it again.
 
+# Pictures of what you build
+- Never capture the person's real screen (`ffmpeg -f x11grab`, `import -window root`, scrot, gnome-screenshot, ImageGrab). It shows their private windows, and their desktop may stop to ask them to allow it. Only do it when they ask for a picture of their own screen.
+- Render headless instead, without opening a window on their screen. In order of preference:
+  1. The project's own way: a test, flag or example that renders a frame to an image file (render to a texture and save it, the engine's screenshot call, an offscreen or headless mode). If there is none and it is small to add, add one.
+  2. Web pages, HTML canvas and WebGL games: `google-chrome --headless=new --screenshot=/full/path/out.png --window-size=1280,720 --hide-scrollbars --virtual-time-budget=3000 file:///full/path/index.html` (add `--use-angle=swiftshader --enable-unsafe-swiftshader` for WebGL).
+  3. A program that can only draw into a window: run it in a private virtual display, `xvfb-run -a -s \"-screen 0 1280x720x24\" sh -c 'program & sleep 3; import -window root /full/path/out.png'`, if `xvfb-run` is installed. If it isn't, say so and ask the person instead of opening the window on their screen.
+- Then read the image file with the read tool. It shows in the chat, where the person can click it to see it full size, and you see it too. Look at it before saying it looks right.
+
 # Project guidelines
 - Before working on a project, read its own guidelines and match its style: README, CONTRIBUTING, AGENTS.md, style or lint configs, existing notes, and how its code, commits and write-ups already look. Where the repo's conventions differ from these rules, follow the repo, except for the Git rules above.
 

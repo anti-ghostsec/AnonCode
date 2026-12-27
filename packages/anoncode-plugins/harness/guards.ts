@@ -42,6 +42,8 @@ export type State = {
   reads: { [path: string]: { version: string; skipped: boolean; at?: number; length?: number } }
   /** How many outputs of refetchable tools (read, grep, …) came back so far: micro-compaction clears all but the newest. */
   refetched?: number
+  /** A screen capture refused once: the same command again goes through (see `screenGrab`). */
+  screenWarned?: string
 }
 
 export const fresh = (): State => ({ failures: {}, reads: {} })
@@ -66,11 +68,29 @@ export function secretInCommand(tool: string, input: unknown) {
   return found ? `${found.slice(0, found.indexOf("=") + 1 || 6)}…` : undefined
 }
 
+/**
+ * A command that captures the person's real screen: `ffmpeg -f x11grab`, `import -window root`, `xwd -root`, scrot,
+ * maim, grim, gnome-screenshot, or Python's ImageGrab, pyautogui and mss. Returns the part that does it. It shows
+ * everything on the screen, private windows included, and a desktop that guards the screen asks the person to allow
+ * it. Inside a private virtual display (xvfb-run, Xvfb) it captures nothing of theirs, so it is fine there.
+ */
+export function screenGrab(tool: string, input: unknown) {
+  if (tool !== "shell" && tool !== "bash") return undefined
+  const command = typeof (input as { command?: unknown })?.command === "string" ? (input as { command: string }).command : ""
+  if (/\b(?:xvfb-run|Xvfb)\b/.test(command)) return undefined
+  return /-f\s+x11grab\b|\bimport\s+(?:-\S+\s+)*-window\s+root\b|\bxwd\b[^\n|;&]*-root\b|\b(?:scrot|maim|grim|gnome-screenshot|spectacle|flameshot|xfce4-screenshooter)\b|\bImageGrab\.grab\b|\bpyautogui\.screenshot\b|\bmss\s*\(\s*\)/.exec(
+    command,
+  )?.[0]
+}
+
 /** Before a call: the reason to refuse it, if it is a repeat that can't help or would leak a secret. */
 export function refusal(guards: State, tool: string, input: unknown) {
   const secret = secretInCommand(tool, input)
   if (secret)
     return `Refused: this command has a login token or key written into it ("${secret}"). Commands show in the chat, the process list and logs, so it would leak. Don't copy tokens into commands: git and gh already have the person's GitHub login (check with \`gh auth status\`), and a key that must be passed can be read where it is kept, as in \`GH_TOKEN=$(gh auth token)\`. If no login works, tell the person.`
+  const grab = screenGrab(tool, input)
+  if (grab && guards.screenWarned !== callSignature(tool, input))
+    return `Refused once: "${grab}" captures the person's real screen. That shows everything on it, other programs' private windows included, and their desktop may stop to ask them to allow it. Make the picture without their screen: the program's own screenshot or render-to-file, a headless browser (\`google-chrome --headless=new --hide-scrollbars --screenshot=out.png URL\`), or a private virtual display (\`xvfb-run\`) if one is installed. Then read the image file so it shows in the chat. Only if the person asked for a picture of their own screen, run this same command again and it goes through.`
   const failed = guards.failures[callSignature(tool, input)]
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`

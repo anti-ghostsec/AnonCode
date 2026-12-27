@@ -70,6 +70,10 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   made again and again, edit-then-run with the same edit) is refused the fourth time round.
   A shell command with a login token or key written into it (`gho_…`, `ghp_…`, `sk-…`, `…TOKEN=` set to
   a literal) is refused, since commands show in the chat and the process list.
+- **Screen captures.** A command that captures the person's real screen (`ffmpeg -f x11grab`,
+  `import -window root`, scrot, grim, ImageGrab and the like) is refused once with the headless ways to
+  make the picture instead. Inside `xvfb-run` or `Xvfb` it is allowed, and the same command run again
+  goes through, for when the person asked for their own screen.
 - **Wake-up watch.** When a chat goes idle the harness notes what of its own is still running in the
   background and whether its last reply promises to carry on later. It sends one "Wake-up check" when
   that work has ended but the chat wasn't woken within 45 seconds (a wake-up can be lost, for example

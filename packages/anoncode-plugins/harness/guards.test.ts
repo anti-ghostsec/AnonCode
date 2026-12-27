@@ -131,3 +131,16 @@ test("a token written into a command is refused; reading one from where it is ke
   expect(refused).toContain("token")
   expect(refused).not.toContain("a".repeat(36))
 })
+
+test("a capture of the real screen is refused once, a private display is not", () => {
+  const grab = { command: "ffmpeg -y -f x11grab -video_size 1280x720 -i :0 -frames:v 1 shot.png" }
+  expect(Guards.screenGrab("shell", grab)).toBe("-f x11grab")
+  expect(Guards.screenGrab("shell", { command: "import -window root shot.png" })).toContain("-window root")
+  expect(Guards.screenGrab("shell", { command: "python3 -c 'from PIL import ImageGrab; ImageGrab.grab().save(\"a.png\")'" })).toBe("ImageGrab.grab")
+  expect(Guards.screenGrab("shell", { command: "xvfb-run -a sh -c 'game & sleep 3; import -window root shot.png'" })).toBeUndefined()
+  expect(Guards.screenGrab("shell", { command: "google-chrome --headless=new --screenshot=out.png index.html" })).toBeUndefined()
+  expect(Guards.screenGrab("shell", { command: "grep -r maimed notes.txt" })).toBeUndefined()
+  const fresh = Guards.fresh()
+  expect(Guards.refusal(fresh, "shell", grab)).toStartWith("Refused once:")
+  expect(Guards.refusal({ ...fresh, screenWarned: Guards.callSignature("shell", grab) }, "shell", grab)).toBeUndefined()
+})

@@ -3371,6 +3371,25 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
     });
+    // Pictures it returned (a screenshot or render the agent read) show
+    // under its name, outside the fold; a click shows one full size.
+    let pictures: Vec<&str> = state["content"].as_array().into_iter().flatten().filter(|c| c["type"] == "file" && c["mime"].as_str().is_some_and(|m| m.starts_with("image/"))).filter_map(|c| c["uri"].as_str()).collect();
+    if !pictures.is_empty() {
+        egui::Frame::NONE.inner_margin(egui::Margin { left: 18, top: 2, bottom: 4, ..Default::default() }).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for uri in pictures {
+                    let Some(texture) = picture(ui.ctx(), uri) else {
+                        ui.weak("(a picture that couldn't be shown)");
+                        continue;
+                    };
+                    let shown = ui.add(egui::Image::new(&texture).max_size(egui::vec2(360.0, 220.0)).corner_radius(4.0).sense(egui::Sense::click()));
+                    if shown.on_hover_cursor(egui::CursorIcon::ZoomIn).on_hover_text("Click to see it full size").clicked() {
+                        ui.data_mut(|d| d.insert_temp(viewer_id(), texture.clone()));
+                    }
+                }
+            });
+        });
+    }
     if let Some(shell) = running {
         egui::Frame::NONE.inner_margin(egui::Margin { left: 18, ..Default::default() }).show(ui, |ui| {
             if running_row(ui, &shell, false) {
@@ -3378,6 +3397,52 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
             }
         });
         ui.ctx().request_repaint_after(Duration::from_secs(1));
+    }
+}
+
+/// Where a picture clicked in the chat waits to be shown full size.
+fn viewer_id() -> egui::Id {
+    egui::Id::unique("anoncode-picture-viewer")
+}
+
+/// A picture from a `data:` URI, decoded once and kept as a texture. None if
+/// it can't be decoded (that is remembered too, so it isn't tried each frame).
+fn picture(ctx: &egui::Context, uri: &str) -> Option<egui::TextureHandle> {
+    let tail = &uri.as_bytes()[uri.len().saturating_sub(96)..];
+    let key = egui::Id::unique("anoncode-picture").with((uri.len(), tail));
+    if let Some(known) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(key)) {
+        return known;
+    }
+    let decoded = (|| {
+        use base64::Engine as _;
+        let bytes = base64::engine::general_purpose::STANDARD.decode(uri.split_once(";base64,")?.1.trim()).ok()?;
+        let image = image::load_from_memory(&bytes).ok()?;
+        // Bigger than a texture may be: shrunk, which a screen can't show anyway.
+        let image = if image.width() > 4096 || image.height() > 4096 { image.thumbnail(4096, 4096) } else { image };
+        let rgba = image.to_rgba8();
+        let size = [rgba.width() as usize, rgba.height() as usize];
+        Some(ctx.load_texture("picture", egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), egui::TextureOptions::LINEAR))
+    })();
+    ctx.data_mut(|d| d.insert_temp(key, decoded.clone()));
+    decoded
+}
+
+/// The picture clicked in the chat, over the window and as big as fits.
+/// A click on it, outside it, or Escape closes it.
+fn picture_viewer(ctx: &egui::Context) {
+    let Some(texture) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(viewer_id())) else { return };
+    let room = ctx.content_rect().size() * 0.92 - egui::vec2(24.0, 56.0);
+    let shown = egui::Modal::new(egui::Id::unique("anoncode-picture-modal")).show(ctx, |ui| {
+        let [w, h] = texture.size();
+        let image = ui.add(egui::Image::new(&texture).max_size(room.max(egui::vec2(64.0, 64.0))).sense(egui::Sense::click()));
+        ui.horizontal(|ui| {
+            ui.weak(format!("{w} × {h}"));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| ui.button("Close").clicked() || image.clicked()).inner
+        })
+        .inner
+    });
+    if shown.inner || shown.should_close() {
+        ctx.data_mut(|d| d.remove::<egui::TextureHandle>(viewer_id()));
     }
 }
 
@@ -3493,6 +3558,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         selected_menu(ui.ctx());
+        picture_viewer(ui.ctx());
         // A word added to the spellcheck dictionary last frame: kept with the settings.
         if let Some(word) = ui.data_mut(|d| d.remove_temp::<String>(egui::Id::unique("anoncode-added-word"))) {
             if !self.settings.own_words.iter().any(|w| w.eq_ignore_ascii_case(&word)) {

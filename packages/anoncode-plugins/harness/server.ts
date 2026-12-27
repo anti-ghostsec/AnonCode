@@ -90,6 +90,7 @@ export default Plugin.define({
         }
         return
       }
+      if (reason.startsWith("Refused once:")) session.guards = { ...session.guards, screenWarned: Guards.callSignature(event.tool, event.input) }
       session.refusals++
       if (session.refusals >= MAX_REFUSALS) {
         session.refusals = 0
