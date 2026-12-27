@@ -50,7 +50,8 @@ enum Msg {
     Permissions { id: String, list: Vec<Value> },
     Forms { id: String, list: Vec<Value> },
     /// Commands running now, with the end of what each has printed.
-    Shells { id: String, list: Vec<RunningShell> },
+    /// And the ones that ended, newest first.
+    Shells { id: String, list: Vec<RunningShell>, ended: Vec<RunningShell> },
     Models { id: String, list: Vec<Value> },
     Integrations { id: String, list: Vec<Value> },
     Commands { id: String, list: Vec<(String, String)> },
@@ -190,6 +191,8 @@ struct Shared {
     /// The event stream is connected, so the poller can wait longer.
     streaming: AtomicBool,
     session: Mutex<String>,
+    /// The task list is open, so more of each command's output is fetched.
+    tasks_open: AtomicBool,
 }
 
 /// An unlocked project's chat view.
@@ -210,6 +213,10 @@ struct Tab {
     forms: Vec<Value>,
     /// Commands running now.
     shells: Vec<RunningShell>,
+    /// Commands that ended since the project was opened, newest first.
+    ended: Vec<RunningShell>,
+    /// The command whose output the task list shows.
+    task: String,
     /// The suggested next message (empty: none), and the reply it was asked for.
     suggestion: String,
     suggested_for: String,
@@ -675,6 +682,8 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
     let mut commands_known = false;
     // The chat on screen: its id and its messages by id (ids sort by time).
     let mut loaded: (String, BTreeMap<String, Value>) = Default::default();
+    let mut last_shells: Vec<RunningShell> = Vec::new();
+    let mut ended: Vec<RunningShell> = Vec::new();
     let send = |msg: Msg| {
         let _ = tx.send(msg);
         ctx.request_repaint();
@@ -773,13 +782,26 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
                     id: text(s, "id"),
                     command: text(s, "command"),
                     started: s["time"]["started"].as_f64().unwrap_or(0.0),
-                    tail: client.shell_tail(&text(s, "id"), 1500).unwrap_or_default(),
+                    tail: client.shell_tail(&text(s, "id"), if shared.tasks_open.load(Ordering::SeqCst) { TASK_OUTPUT } else { 1500 }).unwrap_or_default(),
+                    ..Default::default()
                 })
                 .collect();
             running = !list.is_empty();
-            let keyed: Vec<Value> = list.iter().map(|s| json!([s.id, s.tail])).collect();
+            for mut gone in std::mem::replace(&mut last_shells, list.clone()) {
+                if !gone.lasting() || list.iter().any(|s| s.id == gone.id) {
+                    continue;
+                }
+                // Kept here: the server drops the output of old commands.
+                let info = client.shell(&gone.id);
+                gone.tail = client.shell_tail(&gone.id, TASK_OUTPUT).unwrap_or(gone.tail);
+                gone.ended = info.as_ref().and_then(|i| i["time"]["completed"].as_f64()).unwrap_or_else(now_ms);
+                gone.outcome = outcome(info.as_ref());
+                ended.insert(0, gone);
+                ended.truncate(25);
+            }
+            let keyed: Vec<Value> = list.iter().map(|s| json!([s.id, s.tail])).chain(ended.iter().map(|s| json!([s.id, s.outcome]))).collect();
             if changed("shells", &keyed) {
-                send(Msg::Shells { id: id.clone(), list });
+                send(Msg::Shells { id: id.clone(), list, ended: ended.clone() });
             }
         }
         round += 1;
@@ -886,6 +908,7 @@ impl Tab {
             sessions_changed: AtomicBool::new(false),
             streaming: AtomicBool::new(false),
             session: Mutex::new(text(&saved, "session")),
+            tasks_open: AtomicBool::new(false),
         });
         let (id2, c, s, tx2, ctx2) = (id.to_string(), client.clone(), shared.clone(), tx.clone(), ctx.clone());
         std::thread::spawn(move || poll(id2, c, s, tx2, ctx2));
@@ -901,6 +924,8 @@ impl Tab {
             permissions: Vec::new(),
             forms: Vec::new(),
             shells: Vec::new(),
+            ended: Vec::new(),
+            task: String::new(),
             suggestion: String::new(),
             suggested_for: String::new(),
             form_drafts: BTreeMap::new(),
@@ -1383,8 +1408,9 @@ impl App {
                         tab.permissions = list;
                     }
                 }
-                Msg::Shells { id, list } => {
+                Msg::Shells { id, list, ended } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
+                        tab.ended = ended;
                         tab.shells = list;
                     }
                 }
@@ -2135,6 +2161,15 @@ impl App {
                     if ui.button("Loop…").on_hover_text("A reviewer that checks each turn and tells the agent what to do next").clicked() {
                         open_dialog = Some(Dialog::Loop { id: id.clone(), review: String::new(), time: String::new() });
                     }
+                    let running = tab.shells.iter().filter(|s| s.lasting()).count();
+                    if running + tab.ended.len() > 0 {
+                        let open = tab.shared.tasks_open.load(Ordering::SeqCst);
+                        let label = if running > 0 { format!("Tasks ({running} running)") } else { "Tasks".to_string() };
+                        if ui.add(egui::Button::selectable(open, label)).on_hover_text("Commands running now and the ones that ended, with their output").clicked() {
+                            tab.shared.tasks_open.store(!open, Ordering::SeqCst);
+                            tab.shared.wake.store(true, Ordering::SeqCst);
+                        }
+                    }
                     if tab.working() {
                         ui.spinner();
                         ui.label(RichText::new("working").weak());
@@ -2175,7 +2210,7 @@ impl App {
                         egui::Frame::group(ui.style()).show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new("You · waiting: the agent reads it at its next step").small().strong().color(weak));
+                                ui.label(RichText::new("You · waiting: the agent reads it in a moment").small().strong().color(weak));
                                 // One button for all of them: stopping takes in every waiting message.
                                 if n + 1 == tab.waiting.len() && ui.small_button("Send now").on_hover_text("Stop what the agent is doing and have it read this now").clicked() {
                                     now_waiting = true;
@@ -2198,6 +2233,16 @@ impl App {
                 // are listed here, above the message box.
                 let below_top = ui.cursor().top();
                 let mut kill = ui.data_mut(|d| d.remove_temp::<String>(kill_id()));
+                if tab.shared.tasks_open.load(Ordering::SeqCst) {
+                    let mut open = true;
+                    let running: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting()).cloned().collect();
+                    egui::Window::new("Tasks").id(egui::Id::unique(("tasks", &id))).open(&mut open).collapsible(false).default_size([560.0, 420.0]).pivot(egui::Align2::RIGHT_TOP).default_pos(ctx.content_rect().right_top() + egui::vec2(-16.0, 76.0)).show(&ctx, |ui| {
+                        kill = tasks(ui, &running, &tab.ended, &mut tab.task).or(kill.take());
+                    });
+                    if !open {
+                        tab.shared.tasks_open.store(false, Ordering::SeqCst);
+                    }
+                }
                 let shown_in_chat: Vec<String> = tab
                     .messages
                     .iter()
@@ -2885,7 +2930,15 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
         }
         "synthetic" | "system" | "skill" => {
             let label = m["description"].as_str().filter(|d| !d.is_empty()).unwrap_or(if m["type"] == "system" { "System note" } else { "Automatic message" });
-            egui::CollapsingHeader::new(fit(ui, RichText::new(label).weak().small())).id_salt("note").show(ui, |ui| {
+            // A background command's notice says what happened, not only which command.
+            let happened = match (m["metadata"]["source"].as_str(), m["metadata"]["state"].as_str()) {
+                (Some("shell"), Some("matched")) => "Printed what it waits for: ",
+                (Some("shell"), Some("completed")) => "Ended: ",
+                (Some("shell"), Some("error")) => "Failed: ",
+                (Some("shell"), Some("cancelled")) => "Stopped: ",
+                _ => "",
+            };
+            egui::CollapsingHeader::new(fit(ui, RichText::new(format!("{happened}{label}")).weak().small())).id_salt("note").show(ui, |ui| {
                 let body = m["text"].as_str().unwrap_or("");
                 copy_menu(ui.label(RichText::new(body).weak()), body);
             });
@@ -3331,12 +3384,83 @@ pub struct RunningShell {
     started: f64,
     /// The end of what it has printed.
     tail: String,
+    /// When it ended (0: still running), and how.
+    ended: f64,
+    outcome: String,
+}
+
+/// How much of a command's output the task list shows.
+const TASK_OUTPUT: u64 = 60_000;
+
+fn now_ms() -> f64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0)
+}
+
+/// How a command ended, in a word or two. One the server no longer has was stopped by hand.
+fn outcome(info: Option<&Value>) -> String {
+    let Some(info) = info else { return "stopped".to_string() };
+    match (info["status"].as_str().unwrap_or(""), info["exit"].as_i64()) {
+        ("exited", Some(0)) => "finished".to_string(),
+        ("exited", Some(code)) if info["signal"].is_null() => format!("failed (exit {code})"),
+        ("timeout", _) => "stopped at its time limit".to_string(),
+        _ => "stopped".to_string(),
+    }
+}
+
+/// Output as a terminal would leave it: a progress line rewritten in place shows its last state only.
+fn settled(output: &str) -> String {
+    output.lines().map(|line| line.trim_end_matches('\r').rsplit('\r').next().unwrap_or("")).collect::<Vec<_>>().join("\n")
+}
+
+/// The task list: commands running now, then ended ones, and the output of the one picked. Returns one to stop.
+fn tasks(ui: &mut Ui, running: &[RunningShell], ended: &[RunningShell], picked: &mut String) -> Option<String> {
+    let mut kill = None;
+    if running.is_empty() && ended.is_empty() {
+        ui.label(RichText::new("Nothing is running.").weak());
+        return None;
+    }
+    if !running.iter().chain(ended).any(|s| s.id == *picked) {
+        *picked = running.first().or(ended.first()).map(|s| s.id.clone()).unwrap_or_default();
+    }
+    ScrollArea::vertical().id_salt("task-list").max_height(150.0).show(ui, |ui| {
+        for shell in running.iter().chain(ended) {
+            ui.push_id(&shell.id, |ui| {
+                ui.horizontal(|ui| {
+                    if shell.ended == 0.0 && round_button(ui, Icon::Stop, true).on_hover_text("Kill this command (and what it started)").clicked() {
+                        kill = Some(shell.id.clone());
+                    }
+                    let state = if shell.ended == 0.0 { format!("running {}", shell.elapsed()) } else { format!("{} · {}", shell.outcome, shell.elapsed()) };
+                    let color = if shell.outcome.starts_with("failed") { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
+                    ui.label(RichText::new(state).small().color(color));
+                    let name = RichText::new(shell.command.lines().next().unwrap_or("")).monospace().small();
+                    if ui.add(egui::Button::selectable(shell.id == *picked, name).truncate()).clicked() {
+                        *picked = shell.id.clone();
+                    }
+                });
+            });
+        }
+    });
+    ui.separator();
+    if let Some(shell) = running.iter().chain(ended).find(|s| s.id == *picked) {
+        let output = settled(&shell.tail);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("Output").small().strong());
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text(output.clone());
+            }
+        });
+        ScrollArea::both().id_salt(("task-output", &shell.id)).auto_shrink(false).max_height(240.0).stick_to_bottom(true).show(ui, |ui| {
+            let shown = if output.trim().is_empty() { "(nothing printed yet)" } else { output.as_str() };
+            ui.add(egui::Label::new(RichText::new(shown).monospace().small()).extend());
+        });
+    }
+    kill
 }
 
 impl RunningShell {
     fn seconds(&self) -> u64 {
-        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
-        ((now - self.started) / 1000.0).max(0.0) as u64
+        let until = if self.ended > 0.0 { self.ended } else { now_ms() };
+        ((until - self.started) / 1000.0).max(0.0) as u64
     }
 
     /// Whether it has run long enough to be worth a box and a stop button: for a command that ends at once they would
@@ -4126,6 +4250,12 @@ mod selftest {
                 }
                 !first && !app.tabs.contains_key(&id) && !app.busy.contains(&id)
             }
+            "tasks" => {
+                if let Some(tab) = app.tabs.get(&id) {
+                    tab.shared.tasks_open.store(true, Ordering::SeqCst);
+                }
+                true
+            }
             "quit" => {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 true
@@ -4287,6 +4417,16 @@ mod question_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
+
+    #[test]
+    fn an_ended_command_says_how_it_ended() {
+        assert_eq!(outcome(Some(&json!({ "status": "exited", "exit": 0 }))), "finished");
+        assert_eq!(outcome(Some(&json!({ "status": "exited", "exit": 2 }))), "failed (exit 2)");
+        assert_eq!(outcome(Some(&json!({ "status": "exited", "exit": 143, "signal": "SIGTERM" }))), "stopped");
+        assert_eq!(outcome(Some(&json!({ "status": "timeout", "exit": 143 }))), "stopped at its time limit");
+        assert_eq!(outcome(None), "stopped");
+        assert_eq!(settled("10%\r50%\r100%\r\ndone\r\n"), "100%\ndone");
+    }
 
     #[test]
     fn a_tool_call_is_told_in_plain_words() {

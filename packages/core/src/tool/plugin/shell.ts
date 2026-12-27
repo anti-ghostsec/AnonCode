@@ -5,14 +5,16 @@ import type { Context } from "@opencode/plugin/effect/plugin"
 import type { SessionHooks } from "@opencode/plugin/effect/session"
 import type { ShellCreateBefore } from "@opencode/plugin/effect/shell"
 import type { Tool } from "@opencode/schema/tool"
-import { Deferred, Duration, Effect, Fiber, Schema, Scope } from "effect"
-import { existsSync, readdirSync, readFileSync, readlinkSync, statSync } from "node:fs"
+import { Deferred, Duration, Effect, Fiber, Schema, Scope, Stream } from "effect"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, statSync } from "node:fs"
+import { Bus } from "../../bus.js"
 import { Environment } from "../../environment/index.js"
 import { Job } from "../../job.js"
 import { FileAccess } from "../../file-access.js"
 import { Permission } from "../../permission.js"
 import { NonNegativeInt } from "../../schema.js"
 import { Session } from "../../session.js"
+import { SessionEvent } from "../../session/event.js"
 import { SessionSchema } from "../../session/schema.js"
 import { Shell } from "../../shell.js"
 import { ShellParse } from "../../shell/parse.js"
@@ -32,6 +34,9 @@ export const MOVE_AFTER_MS = fromEnv("ANONCODE_SHELL_MOVE_MS", DEFAULT_TIMEOUT_M
 // Any foreground command that prints nothing for this long is moved to the
 // background too: it is most likely waiting for input that will never come.
 export const SILENT_MS = fromEnv("ANONCODE_SHELL_SILENT_MS", 60 * 1_000)
+// When the person writes while a command holds the turn, it gets this long to finish by itself and is
+// then moved to the background, so the agent reads the message now and not when the command ends.
+const MESSAGE_GRACE_MS = 2 * 1_000
 const WATCH_EVERY_MS = Math.min(5 * 1_000, SILENT_MS / 4)
 // A background command that prints nothing for long is reported to the chat (which wakes it), then
 // again, then stopped: one that hangs forever can't sit there unseen. Output starts the count over.
@@ -73,6 +78,10 @@ export const Input = Schema.Struct({
     description:
       "Run the command in the background and return immediately (useful for dev servers and long-running builds). You do not need to use '&' at the end of the command when using this parameter. You will be notified when it completes. DO NOT poll for completion.",
   }),
+  wake_on: Schema.optionalKey(Schema.Array(Schema.String)).annotate({
+    description:
+      'Texts to look for in a background command\'s output, for example ["listening on", "error"]. You are told once, with the line, as soon as one is printed (upper and lower case are the same), as well as when the command ends. Use it to wait for a server to be ready or to hear of a failure early.',
+  }),
 })
 
 const StructuredOutput = Schema.Struct({
@@ -109,14 +118,20 @@ const toolResult = (output: Output, timeout?: number) => {
 }
 
 // What the model is told when a foreground command was moved to the background for it.
-const movedResult = (why: "slow" | "silent", elapsed: number, shellID: string, pid: number | undefined, tail: string) => ({
+const movedResult = (why: "slow" | "silent" | "message", elapsed: number, shellID: string, pid: number | undefined, tail: string) => ({
   output: [
-    why === "silent"
+    why === "message"
+      ? `The person sent you a message while this command was running, so it was moved to the background (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}) for you to read it now. It is still running and you are told when it ends: don't start it again. Deal with the message first.`
+      : why === "silent"
       ? `The command has printed nothing for ${Math.round(SILENT_MS / 1000)} seconds, so it was moved to the background (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}). It is still running.`
       : `The command was still running after ${Math.round(elapsed / 1000)} seconds, so it was moved to the background (shell ID: ${shellID}${pid ? `, process group ${pid}` : ""}).`,
     tail.trim() ? `Output so far (the end of it):\n${tail}` : "It has printed nothing yet.",
+    ...(why === "message"
+      ? []
+      : [
     "Commands here have no terminal and no keyboard: one that waits for a password, a passphrase, a yes/no or a login never gets an answer. Network transfers can also stall.",
     `If it should have finished by now, stop it${pid ? ` with \`kill -- -${pid}\`` : ""} and do it another way: for git, check \`gh auth status\` and the remote, and never put a token in a command. If it is only slow (a build, a big download), leave it: you will be told when it ends.`,
+        ]),
   ].join("\n\n"),
   shellID,
   truncated: false,
@@ -150,6 +165,33 @@ const serving = (group: number) => {
   }
 }
 
+// Messages the harness, the loop and a campaign write as the person: not a reason to interrupt a command.
+const OWN_SOURCES = new Set(["harness", "loop", "campaign"])
+
+// Reads what was added to a growing file since the last call, as lines. An unfinished last line is
+// looked at too (a prompt has no line break) and again with its rest next time.
+const lineReader = (file: string) => {
+  const buffer = Buffer.alloc(256 * 1024)
+  let offset = 0
+  let rest = ""
+  return () => {
+    try {
+      const handle = openSync(file, "r")
+      try {
+        const read = readSync(handle, buffer, 0, buffer.length, offset)
+        offset += read
+        const lines = (rest + buffer.toString("utf8", 0, read)).split(/[\r\n]+/)
+        rest = (lines.at(-1) ?? "").slice(-4_000)
+        return lines
+      } finally {
+        closeSync(handle)
+      }
+    } catch {
+      return []
+    }
+  }
+}
+
 const minutes = (ms: number) => (ms >= 60_000 ? `${Math.round(ms / 60_000)} minutes` : `${Math.round(ms / 1000)} seconds`)
 
 const quietNotice = (command: string, quiet: number, shellID: string, pid: number | undefined) =>
@@ -171,6 +213,7 @@ export const Plugin = {
   effect: Effect.fn("ShellTool.Plugin")(function* (ctx: Context) {
     const sessions = yield* Session.Service
     const jobs = yield* Job.Service
+    const bus = yield* Bus.Service
     const scope = yield* Scope.Scope
     const environment = yield* Environment.Service
     const access = yield* FileAccess.Service
@@ -239,6 +282,59 @@ export const Plugin = {
           }),
         })
         if (info.notificationID) yield* jobs.completeBackground(info.notificationID)
+      },
+      Effect.forkIn(scope, { startImmediately: true }),
+    )
+
+    // The sessions whose running commands were just moved because the person wrote.
+    const wrote = new Set<SessionSchema.ID>()
+    // The person's messages the agent has not read yet. One it has read started the command, or came before it.
+    const unread = new Set<string>()
+    yield* bus.subscribe([SessionEvent.InboxDelivered, SessionEvent.InboxCancelled]).pipe(
+      Stream.runForEach(({ data }) => Effect.sync(() => unread.delete(data.inboxID))),
+      Effect.forkIn(scope, { startImmediately: true }),
+    )
+    yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+      Stream.filter(({ data }) => data.item.type === "user" && data.item.delivery === "steer" && !OWN_SOURCES.has(String(data.item.payload.metadata?.source))),
+      Stream.runForEach(({ data }) =>
+        Effect.gen(function* () {
+          unread.add(data.inboxID)
+          yield* Effect.sleep(Duration.millis(MESSAGE_GRACE_MS))
+          if (!unread.delete(data.inboxID)) return
+          wrote.add(data.sessionID)
+          yield* jobs.backgroundAll({ sessionID: data.sessionID })
+          // Long enough for each moved call to have read it.
+          yield* Effect.sleep(Duration.seconds(1))
+          wrote.delete(data.sessionID)
+        }).pipe(Effect.forkIn(scope, { startImmediately: true })),
+      ),
+      Effect.forkIn(scope, { startImmediately: true }),
+    )
+
+    // Tells the chat once when a background command prints one of the texts it asked to hear of.
+    const watchOutput = Effect.fn("ShellTool.watchOutput")(
+      function* (sessionID: SessionSchema.ID, info: { id: Parameters<typeof shell.get>[0]; file: string; command: string }, texts: readonly string[]) {
+        const wanted = texts.map((text) => text.trim().toLowerCase()).filter(Boolean)
+        if (wanted.length === 0) return
+        const reader = lineReader(info.file)
+        while (true) {
+          const current = yield* shell.get(info.id).pipe(Effect.option)
+          // Ended: the notice of that has its output.
+          if (current._tag === "None" || current.value.status !== "running") return
+          const line = reader().find((text) => wanted.some((want) => text.toLowerCase().includes(want)))
+          if (line !== undefined) {
+            yield* sessions
+              .synthetic({
+                sessionID,
+                description: info.command,
+                text: `The background command \`${info.command.split("\n")[0]}\` (shell ID: ${info.id}) printed what you asked to be told of:\n${line.trim().slice(0, 500)}\nIt is still running. You are told again only when it ends.`,
+                metadata: { source: "shell", shellID: info.id, state: "matched" },
+              })
+              .pipe(Effect.ignore)
+            return
+          }
+          yield* Effect.sleep(Duration.millis(500))
+        }
       },
       Effect.forkIn(scope, { startImmediately: true }),
     )
@@ -367,6 +463,7 @@ export const Plugin = {
                 yield* jobs.background(job.id)
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
                 yield* watchQuiet(context.sessionID, info)
+                yield* watchOutput(context.sessionID, info, input.wake_on ?? [])
                 return backgroundResult(info.id, info.file)
               }
 
@@ -412,13 +509,15 @@ export const Plugin = {
                 finalTimeout = 0
                 yield* notifyWhenDone(context.sessionID, job.id, info.id, info.command, settled)
                 yield* watchQuiet(context.sessionID, info)
-                if (moved) {
+                yield* watchOutput(context.sessionID, info, input.wake_on ?? [])
+                const why = moved ?? (wrote.has(context.sessionID) ? ("message" as const) : undefined)
+                if (why) {
                   const total = Math.max(0, size())
                   const tail = yield* shell.output(info.id, { cursor: Math.max(0, total - 2_000) }).pipe(
                     Effect.map((page) => page.output),
                     Effect.orElseSucceed(() => ""),
                   )
-                  return movedResult(moved, Date.now() - started, info.id, info.pid, tail)
+                  return movedResult(why, Date.now() - started, info.id, info.pid, tail)
                 }
                 return backgroundResult(info.id, info.file)
               }

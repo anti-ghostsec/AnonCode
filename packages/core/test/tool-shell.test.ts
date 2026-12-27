@@ -131,6 +131,7 @@ const shellPluginSupervisor = makeLocationNode({
   name: "test/shell-plugins",
   layer: Layer.effectDiscard(registerToolPlugin(ShellTool.Plugin)),
   deps: [
+    Bus.node,
     Config.node,
     Environment.node,
     FileAccess.node,
@@ -1177,6 +1178,7 @@ describe("ShellTool", () => {
             }),
           ),
           deps: [
+            Bus.node,
             Environment.node,
             FileAccess.node,
             Permission.node,
@@ -1850,6 +1852,96 @@ describe("ShellTool", () => {
           expect((yield* shell.get(id)).status).toBe("running")
           expect((yield* shell.list()).map((info) => info.id)).toContain(id)
           yield* shell.remove(id)
+        }),
+      )
+    }),
+  )
+
+  it.live("moves the running command aside when the person writes", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const scope = yield* Scope.Scope
+          const sessions = yield* Session.Service
+          const shell = yield* Shell.Service
+          const waiting = yield* executeTool(registry, call({ command: idleCommand }, "call-message")).pipe(
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
+          while ((yield* shell.list()).length === 0) yield* Effect.sleep(Duration.millis(5))
+          yield* sessions.prompt({ sessionID, text: "how is it going?", delivery: "steer", resume: false })
+          const settled = yield* Fiber.join(waiting)
+          expect(settled.content?.[0]).toMatchObject({
+            text: expect.stringContaining("The person sent you a message while this command was running"),
+          })
+          const running = yield* shell.list()
+          expect(running.map((info) => info.command)).toEqual([idleCommand])
+          yield* Effect.forEach(running, (info) => shell.remove(info.id))
+        }),
+      )
+    }),
+  )
+
+  it.live("leaves the running command alone for a message the loop wrote", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const scope = yield* Scope.Scope
+          const sessions = yield* Session.Service
+          const shell = yield* Shell.Service
+          const waiting = yield* executeTool(registry, call({ command: idleCommand }, "call-own-message")).pipe(
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
+          while ((yield* shell.list()).length === 0) yield* Effect.sleep(Duration.millis(5))
+          yield* sessions.prompt({ sessionID, text: "go on", delivery: "steer", resume: false, metadata: { source: "loop" } })
+          yield* Effect.sleep(Duration.millis(2_500))
+          expect(waiting.pollUnsafe()).toBeUndefined()
+          yield* Fiber.interrupt(waiting)
+        }),
+      )
+    }),
+  )
+
+  it.live("leaves a command alone that the person's message started", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const bus = yield* Bus.Service
+          const scope = yield* Scope.Scope
+          const sessions = yield* Session.Service
+          const message = yield* sessions.prompt({ sessionID, text: "build it", delivery: "steer", resume: false })
+          yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: message.id })
+          const running = yield* executeTool(registry, call({ command: idleCommand }, "call-started-by-message")).pipe(
+            Effect.forkIn(scope, { startImmediately: true }),
+          )
+          yield* Effect.sleep(Duration.millis(2_500))
+          expect(running.pollUnsafe()).toBeUndefined()
+          yield* Fiber.interrupt(running)
+        }),
+      )
+    }),
+  )
+
+  it.live("tells the chat once when a background command prints a text it waits for", () =>
+    withTempDir((tmp) => {
+      reset()
+      return withSession(tmp.path, (registry) =>
+        Effect.gen(function* () {
+          const bus = yield* Bus.Service
+          const shell = yield* Shell.Service
+          const told = yield* bus.subscribe(SessionEvent.InboxEnqueued).pipe(
+            Stream.filter((event) => event.data.sessionID === sessionID && event.data.item.type === "synthetic"),
+            Stream.runHead,
+            Effect.forkScoped({ startImmediately: true }),
+          )
+          yield* executeTool(registry, call({ command: startingCommand, background: true, wake_on: ["SERVER start"] }))
+          expect((yield* Fiber.join(told)).valueOrUndefined?.data.item.payload).toMatchObject({
+            text: expect.stringContaining("printed what you asked to be told of:\nserver starting\nIt is still running."),
+            metadata: { source: "shell", state: "matched" },
+          })
+          yield* Effect.forEach(yield* shell.list(), (info) => shell.remove(info.id))
         }),
       )
     }),

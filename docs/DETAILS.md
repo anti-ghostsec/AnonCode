@@ -91,6 +91,9 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   chat again ends the watch. Separately, the shell tool reports a background command that has printed
   nothing for 20 minutes, again at 60, and stops it at 120; new output starts the count over.
   A command that listens on a TCP port is a server, not stuck, and is left alone.
+  A message from the person that the agent hasn't read after 2 seconds moves the running command to the
+  background, so it is read then; messages the harness, a loop or a campaign write don't. With `wake_on`
+  the agent is told once when a background command prints one of the texts it gave.
   Killing processes by a name the agent runs under (`pkill bun`, `killall node`) is refused,
   since it would end the session. A file read again unchanged is answered with a one-line
   notice once. Three refused calls in a row stop the turn; a loop then pauses with that reason.

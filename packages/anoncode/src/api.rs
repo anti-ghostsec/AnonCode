@@ -251,6 +251,11 @@ impl Client {
         self.list("/api/shell")
     }
 
+    /// A command, running or ended. `None`: it was stopped and removed, or ended long ago.
+    pub fn shell(&self, id: &str) -> Option<Value> {
+        self.data("GET", &format!("/api/shell/{id}"), None).ok()
+    }
+
     /// The last `bytes` of what a command has printed so far.
     pub fn shell_tail(&self, id: &str, bytes: u64) -> ApiResult<String> {
         let size = self.data("GET", &format!("/api/shell/{id}/output?cursor=0&limit=1"), None)?["size"].as_u64().unwrap_or(0);
