@@ -87,4 +87,4 @@ export const PARTIAL_READ = (file: string, shown: string | undefined, total: num
 export const OPEN_WORK = (items: readonly string[]) => `You stopped while this work is still open:
 ${items.map((item) => `- ${item}`).join("\n")}
 
-Finish it, or mark what is done or no longer needed, or tell the user what you need from them to go on.`
+Finish it, or tell the user what you need from them to go on. If the list is out of date, send the todo tool the correct one: it replaces the old list, and an empty list clears it.`

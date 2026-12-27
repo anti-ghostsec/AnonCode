@@ -194,3 +194,30 @@ test("three refused calls in a row stop the turn, with the reason left for the l
   await run.hooks.get("tool.execute.before")!({ tool: "read", sessionID: sid, input: { path: "b.js" } })
   expect(await refuse()).not.toContain(Turns.STUCK)
 })
+
+test("open todos are brought up once per state of the list, and never an old list's", async () => {
+  const context: any[] = [
+    { type: "user", id: "u1", text: "fix the leg" },
+    { type: "assistant", content: [{ type: "tool", name: "edit", state: { status: "completed" } }, { type: "text", text: "Done with the first part." }] },
+  ]
+  const run = await start(context)
+  const sid = "s-todo"
+  const old = (content: string, step: number) => ({ key: `todo:${content}`, kind: "todo", text: `[pending] ${content}`, step, ok: false })
+  run.storage.set(`record:${sid}`, { step: 9, facts: [old("old wording", 3), old("new wording", 9)] })
+  const idle = async (turn: string) => {
+    context[0].id = turn
+    await run.hooks.get("session.experimental.idle")!({ sessionID: sid, background: [] })
+  }
+  const write = (todos: { content: string; status: string }[]) =>
+    run.hooks.get("tool.execute.after")!({ tool: "todowrite", sessionID: sid, input: { todos }, status: "completed", result: { output: { todos }, content: [] } })
+  await idle("u1")
+  expect(run.prompts.map((item) => item.text)).toEqual([Turns.OPEN_WORK(["[pending] new wording"])])
+  await idle("u2")
+  expect(run.prompts).toHaveLength(1)
+  await write([{ content: "paint it", status: "in_progress" }])
+  await idle("u3")
+  expect(run.prompts.map((item) => item.text).slice(1)).toEqual([Turns.OPEN_WORK(["[in_progress] paint it"])])
+  await write([])
+  await idle("u4")
+  expect(run.prompts).toHaveLength(2)
+})

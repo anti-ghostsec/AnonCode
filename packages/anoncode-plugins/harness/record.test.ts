@@ -64,3 +64,24 @@ test("lookup filters by key or text", () => {
   expect(TaskRecord.lookup(record, "tests")).toContain("check:tests:bun test")
   expect(TaskRecord.lookup(record, "nothing")).toBe('No fact matches "nothing".')
 })
+
+test("a new todo list replaces the old one", () => {
+  const write = (record: TaskRecord.State, todos: { content: string; status: string }[], status: "completed" | "error" = "completed") =>
+    TaskRecord.observe(record, { tool: "todowrite", input: { todos }, status, ...(status === "error" ? { error: "denied" } : {}) })
+  const todos = (record: TaskRecord.State) => TaskRecord.visible(record).filter((fact) => fact.kind === "todo").map((fact) => fact.text)
+  let record = write(TaskRecord.empty(), [{ content: "fix the leg", status: "in_progress" }, { content: "render it", status: "pending" }])
+  record = write(record, [{ content: "Fix the left leg", status: "completed" }])
+  expect(todos(record)).toEqual(["[completed] Fix the left leg"])
+  record = write(record, [{ content: "something else", status: "pending" }], "error")
+  expect(todos(record)).toEqual(["[completed] Fix the left leg"])
+  record = write(record, [])
+  expect(TaskRecord.visible(record)).toEqual([])
+})
+
+test("a saved record keeps only its newest todo list", () => {
+  const todo = (content: string, step: number) => ({ key: `todo:${content}`, kind: "todo" as const, text: `[pending] ${content}`, step, ok: false })
+  const file = { key: "file:a.ts", kind: "file" as const, text: "a.ts: edited", step: 1, ok: true }
+  const saved = { step: 5, facts: [file, todo("old wording", 2), todo("new wording", 5), todo("second", 5)] }
+  expect(TaskRecord.latestTodos(saved).facts.map((fact) => fact.key)).toEqual(["file:a.ts", "todo:new wording", "todo:second"])
+  expect(TaskRecord.latestTodos({ step: 1, facts: [file] }).facts).toEqual([file])
+})

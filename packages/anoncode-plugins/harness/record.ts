@@ -54,7 +54,19 @@ export type ToolEvent = {
 /** The facts one tool result writes. Each tool result also counts as one step. */
 export function observe(record: State, event: ToolEvent): State {
   const next = { ...record, step: record.step + 1 }
-  return factsOf(event).reduce(put, next)
+  // Each call sends the whole list, so the new one replaces the old: a todo that was reworded or dropped is gone.
+  const facts = replacesTodos(event) ? next.facts.filter((fact) => fact.kind !== "todo") : next.facts
+  return factsOf(event).reduce(put, { ...next, facts })
+}
+
+function replacesTodos(event: ToolEvent) {
+  return (event.tool === "todowrite" || event.tool === "todo") && event.status === "completed" && isRecord(event.input) && Array.isArray(event.input.todos)
+}
+
+/** A saved record without the leftovers of older todo lists, which earlier versions kept. One list is one step. */
+export function latestTodos(record: State): State {
+  const newest = Math.max(...record.facts.filter((fact) => fact.kind === "todo").map((fact) => fact.step))
+  return { ...record, facts: record.facts.filter((fact) => fact.kind !== "todo" || fact.step === newest) }
 }
 
 function factsOf(event: ToolEvent): Omit<Fact, "step">[] {
@@ -99,6 +111,7 @@ function factsOf(event: ToolEvent): Omit<Fact, "step">[] {
   }
 
   if (tool === "todowrite" || tool === "todo") {
+    if (failed) return [failure(tool, "todo list", error)]
     const todos = Array.isArray(input.todos) ? input.todos : []
     return [
       ...todos.flatMap((item) => {
@@ -106,6 +119,7 @@ function factsOf(event: ToolEvent): Omit<Fact, "step">[] {
         const status = typeof item.status === "string" ? item.status : "pending"
         return [{ key: `todo:${item.content}`, kind: "todo" as const, text: `[${status}] ${clip(oneLine(item.content), 140)}`, ok: status === "completed" || status === "cancelled" }]
       }),
+      clearFailure(tool, "todo list"),
     ]
   }
 

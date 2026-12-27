@@ -77,6 +77,7 @@ plugin's tests with `packages/anoncode-plugins/test.sh`.
 - [x] **19. Stopping with work open.** ArtexV2 planner stop hook: with no loop running, a turn
   that did work and ends while goals or todos are still open, without asking you anything, is
   sent back once to finish them, mark them, or say what it needs.
+  A new todo list replaces the old one, and an unchanged list is not brought up again.
 - [x] **20. Repeated failures.** ARTEX fail loop: the same tool call failing the same way three
   times is refused the fourth time, with a note to change the approach.
 - [x] **21. Polling.** ARTEX anti-poll: the same read-only command run again and again with

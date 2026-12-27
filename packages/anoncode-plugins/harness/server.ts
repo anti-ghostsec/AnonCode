@@ -31,7 +31,7 @@ import { Wake } from "./wake"
  * request the model is sent.
  */
 
-type Session = { record: TaskRecord.State; guards: Guards.State; refusals: number; nudges: { turn?: string; thinking: number; report: boolean; open: boolean; refused: boolean; waits: number } }
+type Session = { record: TaskRecord.State; guards: Guards.State; refusals: number; reminded?: string; nudges: { turn?: string; thinking: number; report: boolean; open: boolean; refused: boolean; waits: number } }
 
 const MAX_THINKING_NUDGES = 2
 /** Refused calls in a row before the turn is stopped: a model that keeps sending them is not reading the refusals. */
@@ -56,7 +56,7 @@ export default Plugin.define({
       const known = sessions.get(sessionID)
       if (known) return known
       const stored = (await ctx.storage.get(`record:${sessionID}`)) as TaskRecord.State | undefined
-      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false, waits: 0 } }
+      const session: Session = { record: stored && Array.isArray(stored.facts) ? TaskRecord.latestTodos(stored) : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false, waits: 0 } }
       sessions.set(sessionID, session)
       Bridge.setRecord(sessionID, session.record)
       if (!Bridge.sessionInfo(sessionID)) {
@@ -296,7 +296,10 @@ export default Plugin.define({
         ...Bridge.goals(event.sessionID).filter((goal) => !goal.met).map((goal) => goal.text),
         ...TaskRecord.visible(session.record).filter((fact) => fact.kind === "todo" && !fact.ok).map((fact) => fact.text),
       ]
-      if (open.length === 0) return
+      // Once for each state of the list: told again in a later turn with nothing changed, it only nags.
+      const list = open.join("\n")
+      if (open.length === 0 || session.reminded === list) return
+      session.reminded = list
       session.nudges.open = true
       await nudge(Turns.OPEN_WORK(open.slice(0, 12)))
     })
