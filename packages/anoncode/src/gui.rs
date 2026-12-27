@@ -376,6 +376,11 @@ fn paused(messages: &[Value]) -> bool {
     stopped && refused
 }
 
+/// Whether the window is the one in front. Unknown counts as yes, so it never flashes while in use.
+fn ctx_focused(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.viewport().focused).unwrap_or(true)
+}
+
 /// The text of the agent's last reply.
 fn last_reply(messages: &[Value]) -> String {
     let Some(reply) = messages.iter().rev().find(|m| m["type"] == "assistant") else { return String::new() };
@@ -958,6 +963,10 @@ fn request(tx: &Sender<Msg>, ctx: &egui::Context, id: &str, work: impl FnOnce() 
 impl App {
     fn new(cc: &eframe::CreationContext<'_>, manager: Manager, control: Option<crate::control::Control>) -> App {
         cc.egui_ctx.add_plugin(Selected::default());
+        // egui's small text (9) is hard to read, and much of a chat is in it.
+        cc.egui_ctx.all_styles_mut(|style| {
+            style.text_styles.insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+        });
         crate::spell::start(Vec::new());
         // A signal only sets QUIT, and an idle window draws no frame to see
         // it: wake the window so it closes (and locks everything).
@@ -1208,7 +1217,9 @@ impl App {
         self.run(id, move |m| m.open(&target).map(|()| String::new()));
     }
 
-    fn take_messages(&mut self) {
+    /// Takes in what the background threads sent. Whether a chat now needs the person.
+    fn take_messages(&mut self) -> bool {
+        let mut call = false;
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Projects(list) => {
@@ -1332,7 +1343,13 @@ impl App {
                 Msg::Messages { id, session, list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         if tab.session() == session {
+                            let was_working = tab.working();
                             tab.messages = list;
+                            // It finished: not a chat just opened, nor one that only waits for something.
+                            let waits = paused(&tab.messages) || promises_later(&last_reply(&tab.messages));
+                            if was_working && !tab.working() && !waits {
+                                call = true;
+                            }
                             // Streamed text gives way to the stored text once there is some.
                             let stored = |message: &str, ordinal: u64| {
                                 tab.messages.iter().find(|m| m["id"] == message).and_then(|m| m["content"].get(ordinal as usize)).and_then(|p| p["text"].as_str()).is_some_and(|t| !t.is_empty())
@@ -1362,6 +1379,7 @@ impl App {
                 }
                 Msg::Permissions { id, list } => {
                     if let Some(tab) = self.tabs.get_mut(&id) {
+                        call |= list.len() > tab.permissions.len();
                         tab.permissions = list;
                     }
                 }
@@ -1374,6 +1392,7 @@ impl App {
                     if let Some(tab) = self.tabs.get_mut(&id) {
                         let open: BTreeSet<String> = list.iter().map(|f| text(f, "id")).collect();
                         tab.form_drafts.retain(|form, _| open.contains(form));
+                        call |= list.len() > tab.forms.len();
                         tab.forms = list;
                     }
                 }
@@ -1460,6 +1479,7 @@ impl App {
                 Msg::ForceStop { id, session } => self.force_stop(&id, &session),
             }
         }
+        call
     }
 
     fn tab_bar(&mut self, ui: &mut Ui) {
@@ -1805,6 +1825,8 @@ impl App {
                 .on_hover_text("Your own Downloads folder is the agent's ~/Downloads, so what it downloads lands there. Off: the agent only sees its own folders, and downloads stay inside the project.");
             ui.checkbox(&mut self.settings.spellcheck, "Check spelling in the message box")
                 .on_hover_text("Misspelled words are underlined in red. Right-click one to pick the spelling you meant, or add the word to the dictionary. Code in backticks, paths, links and names like HashMap are skipped.");
+            ui.checkbox(&mut self.settings.call_me, "Flag the window in the taskbar when a chat needs me")
+                .on_hover_text("When a chat finishes its turn, or asks you something, while you are in another window. Not when it has only paused to wait for something.");
             ui.checkbox(&mut self.settings.suggest_next, "Suggest what to say next")
                 .on_hover_text("After each turn the chat's model guesses your next message. It shows grey in the empty message box; press Tab to use it. Each guess is one short extra request to the model.");
             ui.checkbox(&mut self.settings.tool_cache, "Keep build caches between sessions (sealed)")
@@ -2195,7 +2217,7 @@ impl App {
                     ui.group(|ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("The agent is waiting for something to finish. If AnonCode can see it end (a process or a GitHub run), it wakes the agent then; otherwise the agent checks in every 30 minutes. Waiting uses no credits.").small());
+                            ui.label(RichText::new("The agent is waiting for something to finish. If AnonCode can see it end (a process or a GitHub run), it wakes the agent then; otherwise the agent checks in every 30 minutes. Only those check-ins use the model.").small());
                             wake_now = ui.small_button("Wake it now").clicked();
                         });
                     });
@@ -3360,21 +3382,46 @@ fn running_row(ui: &mut Ui, shell: &RunningShell, name: bool) -> bool {
     kill
 }
 
+/// What a tool call did, in plain words: "Ran cargo test", "Read gui.rs".
+fn tool_title(name: &str, input: &Value, running: bool) -> String {
+    let hint = ["path", "command", "pattern", "query", "url", "description"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
+    // A path's last two parts say which file; the whole of it is under the fold.
+    let file = || {
+        let parts: Vec<&str> = hint.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.len() > 2 { format!("…/{}", parts[parts.len() - 2..].join("/")) } else { hint.to_string() }
+    };
+    let (now, then, what) = match name {
+        "shell" | "bash" => ("Running", "Ran", hint.lines().next().unwrap_or("").to_string()),
+        "read" => ("Reading", "Read", file()),
+        "edit" | "patch" => ("Editing", "Edited", file()),
+        "write" => ("Writing", "Wrote", file()),
+        "grep" => ("Searching for", "Searched for", input["pattern"].as_str().unwrap_or(hint).to_string()),
+        "glob" => ("Finding files", "Found files", input["pattern"].as_str().unwrap_or(hint).to_string()),
+        "webfetch" => ("Opening", "Opened", hint.to_string()),
+        "websearch" => ("Searching the web for", "Searched the web for", hint.to_string()),
+        "subagent" => ("Helper agent working:", "Helper agent:", input["description"].as_str().unwrap_or(hint).to_string()),
+        "todowrite" => ("Updating the to-do list", "Updated the to-do list", String::new()),
+        "repo_map" => ("Mapping the project", "Mapped the project", hint.to_string()),
+        _ => (name, name, hint.to_string()),
+    };
+    format!("{} {}", if running { now } else { then }, clip(&what, 80)).trim_end().to_string()
+}
+
 fn tool(ui: &mut Ui, index: usize, part: &Value) {
     let state = &part["state"];
     let status = state["status"].as_str().unwrap_or("");
     let input = &state["input"];
-    // The most telling argument, for the one-line summary.
-    let hint = ["path", "command", "pattern", "query", "url", "description"].iter().find_map(|k| input[*k].as_str()).unwrap_or("");
     // A look at running work that was turned down: the agent has to wait, nothing went wrong.
     let waits = status == "error" && state["error"]["message"].as_str().is_some_and(|e| e.contains(WAITING));
     let mark = match status {
-        "completed" => "done",
-        "error" if waits => "skipped: still running",
-        "error" => "failed",
-        _ => "running",
+        "completed" => "",
+        "error" => "  · failed",
+        _ => " …",
     };
-    let title = format!("{} {}  ({mark})", text(part, "name"), clip(hint, 80));
+    // A command that failed did run; an edit that failed changed nothing.
+    let name = text(part, "name");
+    let ran = status == "completed" || (status == "error" && matches!(name.as_str(), "shell" | "bash"));
+    let title = if waits { format!("Skipped a check, still running: {}", clip(input["command"].as_str().or(input["path"].as_str()).unwrap_or(""), 80)) } else { format!("{}{mark}", tool_title(&name, input, !ran)) };
     let color = if status == "error" && !waits { ui.visuals().error_fg_color } else { ui.visuals().weak_text_color() };
     // A command still running: how long it has run, what it has printed so
     // far and a stop button, under its name and outside the fold.
@@ -3385,7 +3432,7 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
     } else {
         None
     };
-    egui::CollapsingHeader::new(fit(ui, RichText::new(title).monospace().small().color(color))).id_salt(("tool", index)).show(ui, |ui| {
+    egui::CollapsingHeader::new(fit(ui, RichText::new(title).small().color(color))).id_salt(("tool", index)).show(ui, |ui| {
         // A command is shown (and copied) as itself, not as JSON with its
         // quotes and line breaks escaped; the other arguments under it.
         let mut rest = input.clone();
@@ -3619,7 +3666,11 @@ impl eframe::App for App {
         }
         // Wake up now and then even with no input, to notice a signal.
         ui.ctx().request_repaint_after(Duration::from_millis(500));
-        self.take_messages();
+        if self.take_messages() && self.settings.call_me && !ctx_focused(ui.ctx()) {
+            #[cfg(feature = "selftest")]
+            eprintln!("selftest: asked for attention");
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Informational));
+        }
         // Auto-lock: any input counts as use; a working agent keeps it open.
         if ui.ctx().input(|i| !i.events.is_empty() || i.pointer.is_moving()) {
             self.last_input = std::time::Instant::now();
@@ -4236,6 +4287,14 @@ mod question_tests {
 #[cfg(test)]
 mod suggestion_tests {
     use super::*;
+
+    #[test]
+    fn a_tool_call_is_told_in_plain_words() {
+        assert_eq!(tool_title("read", &json!({ "path": "/home/a/project/src/gui.rs" }), false), "Read …/src/gui.rs");
+        assert_eq!(tool_title("shell", &json!({ "command": "cargo test\necho hi", "description": "Test" }), true), "Running cargo test");
+        assert_eq!(tool_title("todowrite", &json!({ "todos": [] }), false), "Updated the to-do list");
+        assert_eq!(tool_title("my_tool", &json!({ "query": "x" }), false), "my_tool x");
+    }
 
     #[test]
     fn a_chat_paused_to_wait_is_told_from_one_the_person_stopped() {
