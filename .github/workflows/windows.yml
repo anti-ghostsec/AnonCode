@@ -31,12 +31,14 @@ jobs:
         run: cargo test --locked
 
       - name: Build
+        if: '!cancelled()'
         working-directory: packages/anoncode
         run: |
           cargo build --release --locked
           cargo build --release --locked --features selftest --target-dir target/selftest
 
       - name: Package
+        if: '!cancelled()'
         run: |
           sh script/package-windows.sh "${GITHUB_SHA::7}" packages/anoncode/target/release/anoncode.exe
           mkdir "$RUNNER_TEMP/try" && 7z x -bso0 AnonCode-*.zip -o"$RUNNER_TEMP/try"
@@ -49,14 +51,14 @@ jobs:
             AnonCode-*.zip.sha256
 
       - name: Plugin tests
-        if: always()
+        if: '!cancelled()'
         run: |
           dir=$(echo "$RUNNER_TEMP"/try/*/)
           cd "$dir" && ./bin/bun.exe install --frozen-lockfile --ignore-scripts && cd packages/anoncode-plugins && PATH="$dir/bin:$PATH" bash test.sh
 
       # The runner has no graphics card: Mesa draws the window in software. For this check only.
       - name: Drive the window
-        if: always()
+        if: '!cancelled()'
         run: |
           dir=$(echo "$RUNNER_TEMP"/try/*/)
           curl -fsSL -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
@@ -67,7 +69,7 @@ jobs:
           "$dir/bin/bun.exe" packages/anoncode/script/window-check.ts "$dir/AnonCode.exe" window-check
 
       - uses: actions/upload-artifact@v4
-        if: always()
+        if: '!cancelled()'
         with:
           name: window-check
           path: window-check

@@ -344,6 +344,13 @@ fn one_login_holds_the_shared_settings() {
 }
 
 #[test]
+fn without_a_sandbox_the_agent_asks_first() {
+    use anoncode::supervisor::{Approvals, Settings};
+    let expected = if cfg!(unix) { Approvals::Auto } else { Approvals::Ask };
+    assert_eq!(Settings::default().approvals, expected);
+}
+
+#[test]
 fn a_record_copied_over_another_does_not_open() {
     let dir = tmp("swap");
     let s = Store::new(Arc::new(vault()), &dir).unwrap();

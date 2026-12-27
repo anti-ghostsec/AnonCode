@@ -194,10 +194,10 @@ impl Default for Settings {
             providers: Vec::new(),
             model: None,
             known: Vec::new(),
-            // The sandbox is a Linux one. Without it the agent asks before it does anything.
-            sandbox: cfg!(unix),
+            sandbox: true,
             web_fetch: Access::Off,
             web_search: Access::Off,
+            // The sandbox is a Linux one, whatever the setting says. Without it the agent asks first.
             approvals: if cfg!(unix) { Approvals::Auto } else { Approvals::Ask },
             focus: true,
             focus_share: 60,
