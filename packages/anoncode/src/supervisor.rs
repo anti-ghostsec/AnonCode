@@ -704,8 +704,15 @@ impl Manager {
             env.extend(own_environment(&home_dir));
         }
         env.extend(git_never_waits());
-        // For testing how stuck commands are handled: shorter limits.
-        for name in ["ANONCODE_SHELL_MOVE_MS", "ANONCODE_SHELL_SILENT_MS", "ANONCODE_SHELL_QUIET_MS"] {
+        // For testing how stuck commands are handled: shorter limits. And the
+        // Arli AI plan's context and parallel requests, where not the default.
+        for name in [
+            "ANONCODE_SHELL_MOVE_MS",
+            "ANONCODE_SHELL_SILENT_MS",
+            "ANONCODE_SHELL_QUIET_MS",
+            "ARLIAI_CONTEXT",
+            "ARLIAI_PARALLEL",
+        ] {
             if let Ok(value) = std::env::var(name) {
                 env.push((name.into(), value));
             }

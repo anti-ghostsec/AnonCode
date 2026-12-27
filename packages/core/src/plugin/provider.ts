@@ -1,4 +1,5 @@
 import { AmazonBedrockPlugin } from "./provider/amazon-bedrock.js"
+import { ArliAIPlugin } from "./provider/arliai.js"
 import { AzurePlugin } from "./provider/azure.js"
 import { CerebrasPlugin } from "./provider/cerebras.js"
 import { ChatGPTPlugin } from "./provider/chatgpt.js"
@@ -38,6 +39,7 @@ export const ProviderPlugins: PluginInternal.InternalPlugin[] = [
   CloudflareAIGatewayPlugin,
   CloudflareWorkersAIPlugin,
   DatabricksPlugin,
+  ArliAIPlugin,
   DigitalOceanPlugin,
   GithubCopilotPlugin,
   GitLabPlugin,

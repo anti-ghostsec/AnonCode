@@ -1759,10 +1759,10 @@ impl App {
             edit_menu(&field, &mut self.set_filter, false);
             let needle = self.set_filter.trim().to_lowercase();
             // Until an agent has run once, only a short list is known.
-            let builtin = [("venice", "Venice AI"), ("openrouter", "OpenRouter"), ("openai", "OpenAI"), ("groq", "Groq"), ("deepseek", "DeepSeek"), ("mistral", "Mistral"), ("xai", "xAI")];
+            let builtin = [("venice", "Venice AI"), ("arliai", "Arli AI"), ("openrouter", "OpenRouter"), ("openai", "OpenAI"), ("groq", "Groq"), ("deepseek", "DeepSeek"), ("mistral", "Mistral"), ("xai", "xAI")];
             let mut known: Vec<(String, String)> = if self.settings.known.is_empty() { builtin.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect() } else { self.settings.known.clone() };
             // The common ones first, then the rest by name.
-            let first = ["venice", "openrouter", "anthropic", "openai", "google", "deepseek", "groq", "mistral", "xai", "ollama", "lmstudio"];
+            let first = ["venice", "arliai", "openrouter", "anthropic", "openai", "google", "deepseek", "groq", "mistral", "xai", "ollama", "lmstudio"];
             known.sort_by_key(|(id, name)| (first.iter().position(|f| f == id).unwrap_or(first.len()), name.to_lowercase()));
             ScrollArea::vertical().max_height(170.0).auto_shrink([false, true]).show(ui, |ui| {
                 for (id, name) in known.iter().filter(|(id, name)| needle.is_empty() || id.contains(&needle) || name.to_lowercase().contains(&needle)) {
