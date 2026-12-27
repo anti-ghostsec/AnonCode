@@ -12,6 +12,9 @@ export * as Wake from "./wake"
  * - its last reply promises to carry on later, but nothing of its own is running (after EMPTY_PROMISE_MS);
  * - it has waited LONG_WAIT_MS on work that is still running: a check that the work isn't stuck.
  *
+ * A chat that answers a reminder with "still waiting" goes idle again with a new watch, so the second reminder about the
+ * same promise comes only after REMIND_AGAIN_MS: the caller passes how many it has had since the person last wrote.
+ *
  * Anything that starts the chat again (a wake, a message, an interrupt) ends the watch. A command that hangs forever is
  * also handled by the shell tool itself: one that prints nothing for long is reported, then stopped.
  */
@@ -19,6 +22,7 @@ export * as Wake from "./wake"
 export const LOST_WAKE_MS = 45_000
 export const EMPTY_PROMISE_MS = 20_000
 export const LONG_WAIT_MS = 30 * 60_000
+export const REMIND_AGAIN_MS = 30 * 60_000
 
 export type Item = { key: string; label: string }
 
@@ -31,6 +35,8 @@ export type Watch = {
   endedAt?: number
   /** The last reply says it will carry on later. */
   promised: boolean
+  /** How long to leave a promise with nothing running before reminding. */
+  emptyAfter: number
   /** Each reminder is sent once per watch. */
   sent: { lost?: boolean; empty?: boolean; long?: boolean }
 }
@@ -62,11 +68,11 @@ export function promises(text: string) {
 }
 
 /** A new watch, as a chat goes idle. `background` is everything listed; only the chat's own work wakes it. */
-export function start(now: number, sessionID: string, background: readonly Background[], lastText: string): Watch {
+export function start(now: number, sessionID: string, background: readonly Background[], lastText: string, reminded = 0): Watch {
   const pending = background
     .filter((work) => work.sessionID === sessionID)
     .map((work) => ({ key: key(work), label: label(work) }))
-  return { since: now, pending, ended: [], promised: promises(lastText), sent: {} }
+  return { since: now, pending, ended: [], promised: promises(lastText), emptyAfter: reminded > 0 ? REMIND_AGAIN_MS : EMPTY_PROMISE_MS, sent: {} }
 }
 
 /** Work with this key ended. */
@@ -86,7 +92,7 @@ export function due(watch: Watch, now: number): { kind: "lost" | "empty" | "long
     return undefined
   }
   if (watch.pending.length === 0) {
-    if (watch.promised && !watch.sent.empty && now - watch.since >= EMPTY_PROMISE_MS) return { kind: "empty", text: EMPTY }
+    if (watch.promised && !watch.sent.empty && now - watch.since >= watch.emptyAfter) return { kind: "empty", text: EMPTY }
     return undefined
   }
   if (!watch.sent.long && now - watch.since >= LONG_WAIT_MS)
@@ -97,7 +103,7 @@ export function due(watch: Watch, now: number): { kind: "lost" | "empty" | "long
 export const LOST = (what: string) =>
   `Wake-up check: ${what} has ended, but this chat wasn't woken to hear about it. Look at how it ended (its output or the notice above) and carry on with what you said you'd do next.`
 
-export const EMPTY = `Wake-up check: you ended your turn saying you'd carry on once something finishes, but nothing of yours is running in the background, so nothing would have woken you. Check now whether it has finished (its output, the process, the file it writes) and carry on. If you're waiting on something outside this chat (a CI run, another program) and it isn't done, tell the person what you're waiting for and end your turn. Start long commands with the shell tool's background option, so you're woken when they end: a command started with &, nohup or setsid isn't tracked.`
+export const EMPTY = `Wake-up check: you ended your turn saying you'd carry on once something finishes, but nothing of yours is running in the background, so nothing would have woken you. Check now whether it has finished (its output, the process, the file it writes) and carry on. If you're waiting on a GitHub run, start \`gh run watch <run id> --exit-status\` once with the shell tool's background option and end your turn: it wakes you when the run ends. If it is something else outside this chat and it isn't done, don't keep checking: tell the person what you're waiting for and end your turn. Start long commands with the shell tool's background option, so you're woken when they end: a command started with &, nohup or setsid isn't tracked.`
 
 export const LONG = (what: string, minutes: number) =>
   `Wake-up check: this chat has waited ${minutes} minutes on ${what}, which is still running. Look at what it has printed. If it is stuck, stop it and do it another way; if it is still making progress, say so in one line and end your turn again.`

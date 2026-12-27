@@ -30,11 +30,13 @@ import { Wake } from "./wake"
  * request the model is sent.
  */
 
-type Session = { record: TaskRecord.State; guards: Guards.State; refusals: number; nudges: { turn?: string; thinking: number; report: boolean; open: boolean; refused: boolean } }
+type Session = { record: TaskRecord.State; guards: Guards.State; refusals: number; nudges: { turn?: string; thinking: number; report: boolean; open: boolean; refused: boolean; waits: number } }
 
 const MAX_THINKING_NUDGES = 2
 /** Refused calls in a row before the turn is stopped: a model that keeps sending them is not reading the refusals. */
 const MAX_REFUSALS = 3
+/** The same for looks at work that is still running: the chat has nothing to do but wait, so it is paused sooner. */
+const MAX_WAITING_REFUSALS = 2
 /** Files up to this size get their line count in a cut-short read's note. */
 const MAX_COUNTED_BYTES = 64 * 1024 * 1024
 
@@ -53,7 +55,7 @@ export default Plugin.define({
       const known = sessions.get(sessionID)
       if (known) return known
       const stored = (await ctx.storage.get(`record:${sessionID}`)) as TaskRecord.State | undefined
-      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false } }
+      const session: Session = { record: stored && Array.isArray(stored.facts) ? stored : TaskRecord.empty(), guards: Guards.fresh(), refusals: 0, nudges: { thinking: 0, report: false, open: false, refused: false, waits: 0 } }
       sessions.set(sessionID, session)
       Bridge.setRecord(sessionID, session.record)
       if (!Bridge.sessionInfo(sessionID)) {
@@ -92,15 +94,23 @@ export default Plugin.define({
       }
       if (reason.startsWith("Refused once:")) session.guards = { ...session.guards, screenWarned: Guards.callSignature(event.tool, event.input) }
       session.refusals++
-      if (session.refusals >= MAX_REFUSALS) {
+      const waiting = reason.startsWith(Guards.WAITING)
+      if (session.refusals >= (waiting ? MAX_WAITING_REFUSALS : MAX_REFUSALS)) {
         session.refusals = 0
-        Bridge.setStuck(event.sessionID, Turns.STUCK)
+        const stopped = waiting ? Turns.PAUSED : Turns.STUCK
+        if (waiting) paused.add(event.sessionID)
+        Bridge.setStuck(event.sessionID, stopped)
         // After this call's refusal is delivered, not from inside the hook that is still running it.
         setTimeout(() => void ctx.session.interrupt({ sessionID: event.sessionID, resume: false }).catch(() => undefined), 0)
-        throw new Error(`${reason}\n\n${Turns.STUCK}`)
+        throw new Error(`${reason}\n\n${stopped}`)
       }
       throw new Error(reason)
     })
+
+    // Chats paused for looking again and again at running work, until their stop comes through.
+    const paused = new Set<string>()
+    // Background commands still running, and the chat each belongs to.
+    const running = new Map<string, Wake.Background & { kind: "shell" }>()
 
     // Every result: the record, the guards, and the re-read skip.
     await ctx.tool.hook("execute.after", async (event) => {
@@ -122,6 +132,9 @@ export default Plugin.define({
       // What a call returned, so a check whose answer keeps changing (a download's progress) isn't taken for a loop.
       const output = failed ? undefined : (text ?? stableText(event.result.output))
       session.guards = Guards.after(session.guards, event.tool, event.input, failed || exited !== undefined, error ?? exited, output)
+      const background = failed ? undefined : (event.result.output as { status?: unknown; shellID?: unknown } | undefined)
+      if (background?.status === "running" && typeof background.shellID === "string")
+        running.set(background.shellID, { kind: "shell", sessionID: event.sessionID, shellID: background.shellID, command: String((event.input as { command?: unknown })?.command ?? "") })
       for (const file of writtenFiles(event.tool, event.input, failed ? undefined : event.result.output)) session.guards = Guards.forgetRead(session.guards, resolve(folderOf(event.sessionID), file))
       if (!failed && Compact.REFETCHABLE.has(event.tool)) session.guards = Guards.refetchable(session.guards)
       if (event.tool === "read" && !failed) {
@@ -200,6 +213,8 @@ export default Plugin.define({
         const due = Wake.due(watch, Date.now())
         if (!due) continue
         watches.set(sessionID, { ...watch, sent: { ...watch.sent, [due.kind]: true } })
+        const session = sessions.get(sessionID)
+        if (due.kind === "empty" && session) session.nudges.waits++
         void ctx.session
           .synthetic({ sessionID, text: due.text, description: "Wake-up check", metadata: { source: "harness" } })
           .catch((error) => console.warn("[anoncode-harness] wake-up check failed", error))
@@ -212,13 +227,13 @@ export default Plugin.define({
       Leases.release(Bridge.leases(), event.sessionID)
       if (Bridge.loopActive(event.sessionID)) return
       const messages = (await ctx.session.context({ sessionID: event.sessionID })) as unknown as Turns.TurnMessage[]
-      // The wake-up watch: reminded if it waits for something that never wakes it.
-      watches.set(event.sessionID, Wake.start(Date.now(), event.sessionID, event.background as readonly Wake.Background[], lastReply(messages)))
-      if (event.background.some((work) => work.sessionID === event.sessionID)) return
       const session = await load(event.sessionID)
       const turn = Turns.currentTurn(messages)
+      if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false, refused: false, waits: 0 }
+      // The wake-up watch: reminded if it waits for something that never wakes it.
+      watches.set(event.sessionID, Wake.start(Date.now(), event.sessionID, event.background as readonly Wake.Background[], lastReply(messages), session.nudges.waits))
+      if (event.background.some((work) => work.sessionID === event.sessionID)) return
       if (!turn.userID) return
-      if (session.nudges.turn !== turn.userID) session.nudges = { turn: turn.userID, thinking: 0, report: false, open: false, refused: false }
       const end = Turns.ending(turn.after)
       const nudge = async (text: string) => ctx.session.prompt({ sessionID: event.sessionID, text, metadata: { source: "harness" } })
       if (end.thinkingOnly && session.nudges.thinking < MAX_THINKING_NUDGES) {
@@ -357,11 +372,19 @@ export default Plugin.define({
       })) {
         if (event.type === "shell.exited") {
           ended(`shell:${event.data.id}`)
+          const session = sessions.get(running.get(event.data.id)?.sessionID ?? "")
+          if (session) session.guards = Guards.woken(session.guards)
+          running.delete(event.data.id)
           continue
         }
         // Started again (woken, a message, a reminder) or stopped by the person: the watch is over.
         if (event.type === "session.execution.started" || event.type === "session.step.started" || event.type === "session.execution.interrupted") {
           watches.delete(event.data.sessionID)
+          const session = sessions.get(event.data.sessionID)
+          if (session && event.type === "session.execution.started") session.guards = Guards.woken(session.guards)
+          // Paused by the harness, not by the person: it still waits, so it is still watched.
+          if (event.type === "session.execution.interrupted" && paused.delete(event.data.sessionID))
+            watches.set(event.data.sessionID, { ...Wake.start(Date.now(), event.data.sessionID, [...running.values()], "", 1), promised: true })
           continue
         }
         // A helper agent's chat finished: its parent's wait on it is over.

@@ -70,6 +70,12 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   made again and again, edit-then-run with the same edit) is refused the fourth time round.
   A shell command with a login token or key written into it (`gho_…`, `ghp_…`, `sk-…`, `…TOKEN=` set to
   a literal) is refused, since commands show in the chat and the process list.
+- **Looking at running work.** `ps -p`, `pgrep`, `kill -0`, `gh run view`, `gh pr checks` and the like, or
+  reading a background command's output file, are let through twice each time the chat is woken, however
+  the answer changes (an elapsed time always does). More are refused for 30 minutes, or until its
+  background work ends or it does other work, and a chat that keeps trying is paused: its background
+  command wakes it when it ends, or a wake-up check does after 30 minutes. Commands that block until
+  the end (`gh run watch`) are allowed.
 - **Screen captures.** A command that captures the person's real screen (`ffmpeg -f x11grab`,
   `import -window root`, scrot, grim, ImageGrab and the like) is refused once with the headless ways to
   make the picture instead. Inside `xvfb-run` or `Xvfb` it is allowed, and the same command run again
@@ -78,7 +84,7 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   background and whether its last reply promises to carry on later. It sends one "Wake-up check" when
   that work has ended but the chat wasn't woken within 45 seconds (a wake-up can be lost, for example
   across a restart), when the reply promised to carry on but nothing of its own is running (after 20
-  seconds), and after 30 minutes of waiting on work that is still running. Anything that starts the
+  seconds; if the chat answers with the same promise, the next one comes after 30 minutes), and after 30 minutes of waiting on work that is still running. Anything that starts the
   chat again ends the watch. Separately, the shell tool reports a background command that has printed
   nothing for 20 minutes, again at 60, and stops it at 120; new output starts the count over.
   Killing processes by a name the agent runs under (`pkill bun`, `killall node`) is refused,

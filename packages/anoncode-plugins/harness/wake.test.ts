@@ -42,3 +42,9 @@ test("a long wait on running work gets one check-in", () => {
   expect(Wake.due(watch, Wake.LONG_WAIT_MS)?.kind).toBe("long")
   expect(Wake.due({ ...watch, sent: { long: true } }, 3 * Wake.LONG_WAIT_MS)).toBeUndefined()
 })
+
+test("a chat that answers a reminder with another promise is not reminded again for half an hour", () => {
+  const again = Wake.start(0, "s1", [], "Still running. I'll push once it finishes.", 1)
+  expect(Wake.due(again, 10 * Wake.EMPTY_PROMISE_MS)).toBeUndefined()
+  expect(Wake.due(again, Wake.REMIND_AGAIN_MS)?.kind).toBe("empty")
+})

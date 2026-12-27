@@ -781,7 +781,7 @@ fn poll(id: String, client: Client, shared: Arc<Shared>, tx: Sender<Msg>, ctx: e
 const KEEP_CHARS: usize = 20_000;
 
 /// What the window keeps of a message: an attachment's name and kind but not its bytes, and long tool output and
-/// arguments cut down, so a long chat stays light to hold and to draw.
+/// arguments cut down (pictures a tool returned are kept whole), so a long chat stays light to hold and to draw.
 fn slim(m: &mut Value) {
     for file in m["files"].as_array_mut().into_iter().flatten() {
         if let Some(o) = file.as_object_mut() {
@@ -800,6 +800,8 @@ fn slim(m: &mut Value) {
                 text.push_str(&format!("\n… ({rest} more bytes not kept by the window)"));
             }
             Value::Array(items) => items.iter_mut().for_each(cut),
+            // A picture is drawn, and half of one can't be.
+            Value::Object(map) if map.get("type").is_some_and(|t| t == "file") && map.get("mime").and_then(Value::as_str).is_some_and(|m| m.starts_with("image/")) => {}
             Value::Object(map) => map.values_mut().for_each(cut),
             _ => {}
         }
@@ -2159,11 +2161,14 @@ impl App {
                 let shown_in_chat: Vec<String> = tab
                     .messages
                     .iter()
-                    .flat_map(|m| m["content"].as_array().cloned().unwrap_or_default())
+                    .flat_map(|m| m["content"].as_array().into_iter().flatten())
                     .filter(|p| p["type"] == "tool" && matches!(p["state"]["status"].as_str(), Some("running" | "pending")))
                     .map(|p| p["state"]["input"]["command"].as_str().unwrap_or("").to_string())
                     .collect();
-                let others: Vec<RunningShell> = tab.shells.iter().filter(|s| !shown_in_chat.contains(&s.command)).cloned().collect();
+                let others: Vec<RunningShell> = tab.shells.iter().filter(|s| s.lasting() && !shown_in_chat.contains(&s.command)).cloned().collect();
+                if tab.shells.iter().any(|s| !s.lasting()) {
+                    ctx.request_repaint_after(Duration::from_millis(500));
+                }
                 // Idle and waiting: say what for, and offer to wake it by hand.
                 let idle = !tab.working() && !tab.messages.is_empty();
                 let promised = idle && others.is_empty() && suggestion_key(&tab.messages).is_some() && promises_later(&last_reply(&tab.messages));
@@ -2172,7 +2177,7 @@ impl App {
                     ui.group(|ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal_wrapped(|ui| {
-                            ui.label(RichText::new("The agent said it would carry on once something finishes, but nothing of its own is running, so nothing will wake it. It gets a wake-up check shortly.").small());
+                            ui.label(RichText::new("The agent said it would carry on once something finishes, but nothing of its own is running, so nothing will wake it. It gets one wake-up check shortly, then one every 30 minutes.").small());
                             wake_now = ui.small_button("Wake it now").clicked();
                         });
                     });
@@ -3289,9 +3294,19 @@ pub struct RunningShell {
 }
 
 impl RunningShell {
-    fn elapsed(&self) -> String {
+    fn seconds(&self) -> u64 {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as f64).unwrap_or(0.0);
-        let secs = ((now - self.started) / 1000.0).max(0.0) as u64;
+        ((now - self.started) / 1000.0).max(0.0) as u64
+    }
+
+    /// Whether it has run long enough to be worth a box and a stop button: for a command that ends at once they would
+    /// only flash past.
+    fn lasting(&self) -> bool {
+        self.seconds() >= 3
+    }
+
+    fn elapsed(&self) -> String {
+        let secs = self.seconds();
         if secs < 60 { format!("{secs}s") } else if secs < 3600 { format!("{}m {:02}s", secs / 60, secs % 60) } else { format!("{}h {:02}m", secs / 3600, secs / 60 % 60) }
     }
 
@@ -3345,7 +3360,7 @@ fn tool(ui: &mut Ui, index: usize, part: &Value) {
     let shell_id = state["metadata"]["shellID"].as_str().or(part["metadata"]["shellID"].as_str()).unwrap_or("");
     let command = input["command"].as_str().unwrap_or("");
     let running = if status == "running" || status == "pending" {
-        ui.data(|d| d.get_temp::<Vec<RunningShell>>(running_id())).unwrap_or_default().into_iter().find(|s| (!shell_id.is_empty() && s.id == shell_id) || (!command.is_empty() && s.command == command))
+        ui.data(|d| d.get_temp::<Vec<RunningShell>>(running_id())).unwrap_or_default().into_iter().filter(RunningShell::lasting).find(|s| (!shell_id.is_empty() && s.id == shell_id) || (!command.is_empty() && s.command == command))
     } else {
         None
     };
@@ -4070,6 +4085,10 @@ mod slim_tests {
         assert_eq!(m["content"][0]["text"].as_str().unwrap().len(), big.len(), "the reply's own text is kept whole");
         assert_eq!(m["content"][1]["state"]["input"]["path"], "a");
         assert!(m["files"][0].get("data").is_none());
+        let uri = format!("data:image/png;base64,{}", "A".repeat(3 * KEEP_CHARS));
+        let mut m = json!({ "content": [{ "type": "tool", "state": { "content": [{ "type": "file", "mime": "image/png", "uri": uri.clone() }] } }] });
+        slim(&mut m);
+        assert_eq!(m["content"][0]["state"]["content"][0]["uri"], uri, "a picture is kept whole");
     }
 }
 

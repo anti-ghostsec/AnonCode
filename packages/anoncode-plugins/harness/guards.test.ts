@@ -144,3 +144,44 @@ test("a capture of the real screen is refused once, a private display is not", (
   expect(Guards.refusal(fresh, "shell", grab)).toStartWith("Refused once:")
   expect(Guards.refusal({ ...fresh, screenWarned: Guards.callSignature("shell", grab) }, "shell", grab)).toBeUndefined()
 })
+
+test("looking again and again at running work is refused, though the elapsed time changes each time", () => {
+  const look = { command: "ps -o etime -p 3163118 2>/dev/null || echo finished" }
+  let guards = Guards.fresh()
+  for (const [i, time] of ["08:39", "08:42"].entries()) {
+    expect(Guards.refusal(guards, "shell", look, i)).toBeUndefined()
+    guards = Guards.after(guards, "shell", look, false, "", `ELAPSED\n${time}`, i)
+  }
+  expect(Guards.refusal(guards, "shell", look, 10)).toStartWith(Guards.WAITING)
+  // Another way of looking doesn't get round it.
+  expect(Guards.refusal(guards, "shell", { command: "gh run view 12 --json status" }, 10)).toStartWith(Guards.WAITING)
+  // Half an hour later, once woken, or after other work, it may look again.
+  expect(Guards.refusal(guards, "shell", look, 1 + Guards.CHECK_AGAIN_MS)).toBeUndefined()
+  expect(Guards.refusal(Guards.woken(guards), "shell", look, 10)).toBeUndefined()
+  expect(Guards.refusal(Guards.after(guards, "edit", { path: "a.ts" }, false, "", "ok", 5), "shell", look, 10)).toBeUndefined()
+})
+
+test("only commands that do nothing but look count as a look", () => {
+  const check = (command: string) => Guards.statusCheck("shell", { command })
+  for (const command of [
+    "gh run list --limit 1",
+    "sleep 20 && gh run view 123 --json status,conclusion -q '.status | ascii_downcase'",
+    "gh pr checks 4 2>&1 | tail -5",
+    "gh api repos/o/r/actions/runs/123 --jq .status",
+    "kill -0 991 && echo running || echo done",
+    "pgrep -f clothes; date",
+    "tail -5 /data/shell/sh_2b6e67434001.out",
+  ])
+    expect([command, check(command)]).toEqual([command, true])
+  for (const command of [
+    "gh run watch 123 --exit-status",
+    "gh pr checks 4 --watch",
+    "gh run view 123 --log-failed",
+    "until ! kill -0 991; do sleep 5; done",
+    "git push && gh run list --limit 1",
+    "cargo test; pgrep cargo",
+    "ps aux | grep server",
+    "tail -5 notes.txt",
+  ])
+    expect([command, check(command)]).toEqual([command, false])
+})

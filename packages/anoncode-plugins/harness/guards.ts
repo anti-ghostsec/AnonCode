@@ -42,6 +42,9 @@ export type State = {
   reads: { [path: string]: { version: string; skipped: boolean; at?: number; length?: number } }
   /** How many outputs of refetchable tools (read, grep, …) came back so far: micro-compaction clears all but the newest. */
   refetched?: number
+  /** Looks at whether something is still running, since the chat was last woken (see `statusCheck`), and when the last
+   * one was. */
+  checks?: { count: number; at: number }
   /** A screen capture refused once: the same command again goes through (see `screenGrab`). */
   screenWarned?: string
 }
@@ -83,8 +86,44 @@ export function screenGrab(tool: string, input: unknown) {
   )?.[0]
 }
 
+/** Looks at something still running that are let through each time the chat is woken, and how long until one more is. */
+export const FREE_CHECKS = 2
+export const CHECK_AGAIN_MS = 30 * 60_000
+
+/** How a refused look at running work begins: the harness pauses the chat sooner for these. */
+export const WAITING = "Refused: it is still running."
+
+/**
+ * A command that only looks at whether something is still running: `ps -o etime -p 123 || echo finished`, `pgrep`,
+ * `kill -0`, `gh run view`, `gh pr checks`, or reading a background command's output file. Every part of it must be a
+ * look (or plumbing such as echo, grep, sleep), so a command that also does work never counts. One that blocks until
+ * the end (`gh run watch`, an `until` loop) isn't a look: it is the right way to wait. Nor is reading a failed run's log.
+ */
+export function statusCheck(tool: string, input: unknown) {
+  const value = (input ?? {}) as { command?: unknown; path?: unknown }
+  if (tool === "read") return typeof value.path === "string" && /\bsh_\w+\.out$/.test(value.path)
+  if ((tool !== "shell" && tool !== "bash") || typeof value.command !== "string") return false
+  if (/\bgh\s+run\s+watch\b|--watch\b|--log\b|--log-failed\b/.test(value.command)) return false
+  const looks =
+    /^(?:ps\b.*\s-?-?p(?:id)?[\s=]*\d|pgrep\b|kill\s+-0\b|gh\s+run\s+(?:list|view)\b|gh\s+pr\s+(?:checks|status)\b|gh\s+api\b.*(?:\/actions\/|check-runs|check-suites|\/status\b)|glab\s+ci\s+(?:status|list|get)\b|(?:cat|tail|head|wc|ls|stat|grep)\b.*(?:\bsh_\w+\.out|\/proc\/\d+))/
+  const plumbing = /^(?:echo|printf|sleep|date|true|cd|grep|head|tail|cat|wc|ls|jq|awk|sed|cut|sort|tr|test|\[|ps)(?:\s|$)/
+  const parts = value.command
+    .replace(/\d*>&\d|\d*>\s*\/dev\/null/g, "")
+    // Quoted text is an argument: a `|` in a jq filter doesn't start another command.
+    .replace(/'[^']*'|"[^"]*"/g, (quoted) => quoted.replace(/[|;&\n]/g, " "))
+    .split(/&&|\|\||[;|\n]/)
+    .map((part) => part.trim())
+    .filter(Boolean)
+  return parts.some((part) => looks.test(part)) && parts.every((part) => looks.test(part) || plumbing.test(part))
+}
+
+/** The chat was woken, or its background work ended: there is something new to look at. */
+export function woken(guards: State): State {
+  return { ...guards, checks: undefined }
+}
+
 /** Before a call: the reason to refuse it, if it is a repeat that can't help or would leak a secret. */
-export function refusal(guards: State, tool: string, input: unknown) {
+export function refusal(guards: State, tool: string, input: unknown, now = Date.now()) {
   const secret = secretInCommand(tool, input)
   if (secret)
     return `Refused: this command has a login token or key written into it ("${secret}"). Commands show in the chat, the process list and logs, so it would leak. Don't copy tokens into commands: git and gh already have the person's GitHub login (check with \`gh auth status\`), and a key that must be passed can be read where it is kept, as in \`GH_TOKEN=$(gh auth token)\`. If no login works, tell the person.`
@@ -94,6 +133,8 @@ export function refusal(guards: State, tool: string, input: unknown) {
   const failed = guards.failures[callSignature(tool, input)]
   if (failed && failed.count >= REPEAT_LIMIT)
     return `Refused: this exact ${tool} call has failed ${failed.count} times in a row with the same error ("${clip(failed.error, 200)}"). Running it again can't give a different result. Change the input or the approach, or tell the user what is blocking you.`
+  if (guards.checks && guards.checks.count >= FREE_CHECKS && now - guards.checks.at < CHECK_AGAIN_MS && statusCheck(tool, input))
+    return `${WAITING} You have looked ${guards.checks.count} times, and looking again doesn't make it finish sooner; each look costs the person credits. A command you started with the shell tool wakes you when it ends, so just end your turn now: say in one line what you are waiting for. For a GitHub run, start \`gh run watch <run id> --exit-status\` once with the shell tool's background option, then end your turn; it wakes you when the run ends. If there is other work that doesn't depend on it, do that instead.`
   // Polling is a cycle too, but its own message says what to do instead, so it is checked first.
   const command = pollingCommand(tool, input)
   if (command && guards.poll?.command === command && guards.poll.count >= REPEAT_LIMIT)
@@ -114,7 +155,7 @@ export function refusal(guards: State, tool: string, input: unknown) {
  * 10%, then 40%, then 80%) is making progress, so it is neither a cycle nor a stuck poll. Only the same answer again
  * counts as a repeat.
  */
-export function after(guards: State, tool: string, input: unknown, failed: boolean, error = "", output?: string): State {
+export function after(guards: State, tool: string, input: unknown, failed: boolean, error = "", output?: string, now = Date.now()): State {
   // A call this guard refused never ran: it says nothing new about the call.
   if (failed && error.startsWith("Refused:")) return guards
   const signature = callSignature(tool, input)
@@ -128,8 +169,13 @@ export function after(guards: State, tool: string, input: unknown, failed: boole
   const command = pollingCommand(tool, input)
   const same = guards.poll?.command === command && guards.poll?.result === outcome
   const poll = command ? { command, count: same ? guards.poll!.count + 1 : 1, result: outcome } : tool === "shell" || tool === "bash" ? undefined : guards.poll
-  return { ...guards, failures, poll, recent }
+  // Other work in between (an edit, a build) makes a look worth something again.
+  const checks = statusCheck(tool, input) ? { count: (guards.checks?.count ?? 0) + 1, at: now } : WORK.has(tool) ? undefined : guards.checks
+  return { ...guards, failures, poll, recent, checks }
 }
+
+/** Tools whose use means the agent is getting on with something. */
+const WORK = new Set(["edit", "write", "patch", "shell", "bash", "subagent"])
 
 /**
  * A shell command that sleeps and then checks something: `sleep 5 && curl …`, `cat x; sleep 10`. Returns the command

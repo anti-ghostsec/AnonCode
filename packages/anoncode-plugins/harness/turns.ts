@@ -65,6 +65,8 @@ export const THOUGHT_TOO_LONG = `Your thinking used up the whole reply before yo
 
 export const NO_REPORT = `You ran several tools this turn and ended without saying anything. Tell the user what you found and did, in a few lines, and what is left if anything.`
 
+export const PAUSED = `Paused: this chat kept checking on something that is still running. It is woken when its background work ends, and otherwise looks again in 30 minutes. You can also write to it at any time.`
+
 export const STUCK = `Stopped: the last three tool calls were all refused as repeats that can't help, and the model kept sending them. Look at what is failing, or give the task to a stronger model.`
 
 export const CAN_ACT = `You do have access here: you have tools that read, search and edit the files in this project and run shell commands in it. Don't ask the user to paste things or do the steps; use the tools and do the task yourself.`
