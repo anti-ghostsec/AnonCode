@@ -1,3 +1,6 @@
+// No console window behind the app on Windows.
+#![cfg_attr(all(windows, feature = "gui", not(feature = "selftest")), windows_subsystem = "windows")]
+
 use std::io::Read;
 use std::path::PathBuf;
 
@@ -32,6 +35,12 @@ fn root() -> Option<PathBuf> {
 }
 
 fn main() {
+    // The rest of the app, git and the agent's tools look for the home folder there.
+    #[cfg(windows)]
+    if let (None, Some(home)) = (std::env::var_os("HOME"), std::env::var_os("USERPROFILE")) {
+        // SAFETY: nothing else runs yet.
+        unsafe { std::env::set_var("HOME", home) };
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match run(&args) {
         Ok(()) => 0,
@@ -74,6 +83,7 @@ fn run(args: &[String]) -> Result<(), Error> {
                 }
                 None => None,
             };
+            #[cfg(unix)]
             // An `anoncode` command and menu entry in the user's own folders, for
             // the copy that runs. Not for test runs with a home of their own.
             if std::env::var_os("ANONCODE_HOME").is_none() && std::env::var_os("ANONCODE_NO_LAUNCHER").is_none() {

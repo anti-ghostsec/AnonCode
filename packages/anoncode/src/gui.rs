@@ -27,6 +27,7 @@ use crate::Result;
 /// Set by Ctrl+C and friends: close the window, which locks everything.
 pub static QUIT: AtomicBool = AtomicBool::new(false);
 
+#[cfg(unix)]
 extern "C" fn on_signal(_: libc::c_int) {
     QUIT.store(true, Ordering::SeqCst);
 }
@@ -278,10 +279,23 @@ fn entries(dir: &std::path::Path) -> Vec<(String, bool)> {
     list
 }
 
+/// Opens a folder in the desktop's file manager.
+fn open_folder(dir: &std::path::Path) {
+    let program = if cfg!(windows) { "explorer" } else { "xdg-open" };
+    let _ = std::process::Command::new(program).arg(dir).spawn();
+}
+
 /// Opens the desktop's own file chooser (zenity, or kdialog on KDE) off the
 /// interface thread, and reports what was chosen in [`Msg::Picked`].
 fn pick(tx: &Sender<Msg>, ctx: &egui::Context, id: &str, title: &str, folder: bool) {
     let (tx, ctx, id, title) = (tx.clone(), ctx.clone(), id.to_string(), title.to_string());
+    #[cfg(windows)]
+    std::thread::spawn(move || {
+        let paths = crate::windows::choose(&title, folder);
+        let _ = tx.send(Msg::Picked { id, folder, paths });
+        ctx.request_repaint();
+    });
+    #[cfg(not(windows))]
     std::thread::spawn(move || {
         let start = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("/"));
         let start = format!("{}/", start.display());
@@ -1791,9 +1805,12 @@ impl App {
             ui.separator();
             ui.strong("The agent");
             let before = self.settings.agent_part();
-            ui.checkbox(&mut self.settings.sandbox, "Run the agent in a sandbox (bubblewrap)")
-                .on_hover_text("It sees only the project and its own data, never your home folder, and starts with none of your environment. Turn off only if a tool you need can't work inside it.");
-            if !self.settings.sandbox {
+            if cfg!(windows) {
+                ui.label("There is no sandbox on Windows yet, so by default the agent asks before it runs a command or changes a file.");
+            } else {
+                ui.checkbox(&mut self.settings.sandbox, "Run the agent in a sandbox (bubblewrap)").on_hover_text("It sees only the project and its own data, never your home folder, and starts with none of your environment. Turn off only if a tool you need can't work inside it.");
+            }
+            if !self.settings.sandbox || cfg!(windows) {
                 ui.colored_label(ui.visuals().warn_fg_color, "Without the sandbox the agent can read and change everything your account can.");
             }
             ui.horizontal(|ui| {
@@ -1985,7 +2002,7 @@ impl App {
                             };
                         }
                         if ui.small_button("Folder").on_hover_text("Open its folder to read or edit it").clicked() {
-                            let _ = std::process::Command::new("xdg-open").arg(&plugin.dir).spawn();
+                            open_folder(&plugin.dir.as_ref());
                         }
                     });
                 });
@@ -2022,7 +2039,7 @@ impl App {
                             self.plugin_new.clear();
                             self.plugins_changed = true;
                             refresh = true;
-                            let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                            open_folder(&dir.as_ref());
                             format!("Made {}. Edit server.ts there, then reopen projects.", dir.display())
                         }
                         Err(e) => format!("Could not make it: {e}"),
@@ -2031,7 +2048,7 @@ impl App {
                 if ui.button("Your plugins folder").clicked() {
                     let dir = crate::plugins::user_dir(&base);
                     let _ = std::fs::create_dir_all(&dir);
-                    let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
+                    open_folder(dir.as_ref());
                 }
             });
             if !self.plugin_note.is_empty() {
@@ -3936,6 +3953,7 @@ pub fn run(cfg: Config, control: Option<crate::control::Control>) -> Result<()> 
     // the app id in the class and leaves the instance empty.
     let app_id = control.as_ref().map(|c| c.app_id()).unwrap_or_else(|| "anoncode".into());
     let manager = Manager::new(cfg)?;
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as usize);
         libc::signal(libc::SIGTERM, on_signal as *const () as usize);

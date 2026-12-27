@@ -1,0 +1,73 @@
+name: windows
+
+# Builds the Windows preview, runs its tests and drives the real window with a stand-in model.
+on:
+  push:
+    branches: [windows]
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            packages/anoncode/target
+          key: windows-${{ hashFiles('packages/anoncode/Cargo.lock') }}-${{ github.sha }}
+          restore-keys: windows-${{ hashFiles('packages/anoncode/Cargo.lock') }}-
+
+      - name: Test
+        working-directory: packages/anoncode
+        run: cargo test --locked
+
+      - name: Build
+        working-directory: packages/anoncode
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --features selftest --target-dir target/selftest
+
+      - name: Package
+        run: |
+          sh script/package-windows.sh "${GITHUB_SHA::7}" packages/anoncode/target/release/anoncode.exe
+          mkdir "$RUNNER_TEMP/try" && 7z x -bso0 AnonCode-*.zip -o"$RUNNER_TEMP/try"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AnonCode-windows-preview
+          path: |
+            AnonCode-*.zip
+            AnonCode-*.zip.sha256
+
+      - name: Plugin tests
+        if: always()
+        run: |
+          dir=$(echo "$RUNNER_TEMP"/try/*/)
+          cd "$dir" && ./bin/bun.exe install --frozen-lockfile --ignore-scripts && cd packages/anoncode-plugins && PATH="$dir/bin:$PATH" bash test.sh
+
+      # The runner has no graphics card: Mesa draws the window in software. For this check only.
+      - name: Drive the window
+        if: always()
+        run: |
+          dir=$(echo "$RUNNER_TEMP"/try/*/)
+          curl -fsSL -o mesa.7z https://github.com/pal1000/mesa-dist-win/releases/download/26.3.3/mesa3d-26.3.3-release-msvc.7z
+          echo "13e1eac06eae95235d9fc539479e76249aae620073db2a9f3724c25a4d92f48c  mesa.7z" | sha256sum -c -
+          7z e -bso0 mesa.7z x64/opengl32.dll x64/libgallium_wgl.dll -o"$dir"
+          cp packages/anoncode/target/selftest/release/anoncode.exe "$dir/AnonCode.exe"
+          rm -rf "$dir/node_modules"
+          "$dir/bin/bun.exe" packages/anoncode/script/window-check.ts "$dir/AnonCode.exe" window-check
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: window-check
+          path: window-check

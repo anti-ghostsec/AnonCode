@@ -24,9 +24,13 @@
 //! written once the window is unlocked, even with no project open, and again
 //! whenever projects open or close.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, Read};
+#[cfg(unix)]
+use std::io::{BufReader, Write};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+#[cfg(unix)]
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -96,6 +100,7 @@ pub fn discovery_path() -> Option<PathBuf> {
 
 /// Takes away the files of AnonCode windows that were killed before they
 /// could clean up: `anoncode-<pid>.json` and `.sock` whose process is gone.
+#[cfg(unix)]
 pub fn sweep_stale(dir: &std::path::Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
@@ -117,6 +122,7 @@ pub fn socket_path(discovery: &std::path::Path) -> PathBuf {
 }
 
 /// The app-control folder, made private.
+#[cfg(unix)]
 fn private_dir(dir: &std::path::Path) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -151,6 +157,7 @@ pub fn discovery(by: &str, title: &str, control: Option<&std::path::Path>, proje
 }
 
 /// Writes the file whole: to a temporary name, then renamed over it.
+#[cfg(unix)]
 pub fn publish(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     private_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
@@ -160,6 +167,22 @@ pub fn publish(path: &std::path::Path, value: &Value) -> std::io::Result<()> {
     file.sync_all()?;
     std::fs::rename(&tmp, path)
 }
+
+/// Another program can control a window on Linux only, so far.
+#[cfg(not(unix))]
+mod elsewhere {
+    use super::*;
+
+    pub fn sweep_stale(_dir: &std::path::Path) {}
+    pub fn publish(_path: &std::path::Path, _value: &Value) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+    pub fn serve(_path: &std::path::Path, _token: Zeroizing<String>, _handle: impl Fn(Request) -> Answer + Send + 'static) -> std::io::Result<()> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
+}
+#[cfg(not(unix))]
+pub use elsewhere::*;
 
 pub fn unpublish(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
@@ -179,6 +202,7 @@ pub type Answer = (u16, Value);
 /// the controller's requests. Each request with the right bearer token is
 /// passed to `handle`; the rest get 401. `handle` runs on the listener's
 /// thread, one request at a time.
+#[cfg(unix)]
 pub fn serve(path: &std::path::Path, token: Zeroizing<String>, handle: impl Fn(Request) -> Answer + Send + 'static) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     private_dir(path.parent().unwrap_or(std::path::Path::new(".")))?;
@@ -193,6 +217,7 @@ pub fn serve(path: &std::path::Path, token: Zeroizing<String>, handle: impl Fn(R
     Ok(())
 }
 
+#[cfg(unix)]
 fn answer(mut stream: UnixStream, token: &str, handle: &impl Fn(Request) -> Answer) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -241,13 +266,14 @@ fn answer(mut stream: UnixStream, token: &str, handle: &impl Fn(Request) -> Answ
     stream.flush()
 }
 
+#[cfg(unix)]
 fn bearer_matches(header: &str, token: &str) -> bool {
     use subtle::ConstantTimeEq;
     let Some(given) = header.strip_prefix("Bearer ") else { return false };
     given.len() == token.len() && bool::from(given.as_bytes().ct_eq(token.as_bytes()))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

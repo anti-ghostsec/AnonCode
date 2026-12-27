@@ -109,6 +109,7 @@ dependencies = [
  "spellbook",
  "subtle",
  "ureq",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 

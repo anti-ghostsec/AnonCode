@@ -70,6 +70,11 @@ pub fn create_private_dir(dir: &Path) -> io::Result<()> {
     b.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    #[cfg(windows)]
+    if !dir.exists() {
+        b.create(dir)?;
+        return crate::windows::make_private(dir);
+    }
     b.create(dir)
 }
 

@@ -21,6 +21,7 @@ pub mod fsx;
 #[cfg(feature = "gui")]
 pub mod gui;
 pub mod http;
+#[cfg(unix)]
 pub mod launcher;
 pub mod plugins;
 pub mod projects;
@@ -31,6 +32,8 @@ pub mod store;
 pub mod supervisor;
 pub mod tidy;
 pub mod vault;
+#[cfg(windows)]
+pub mod windows;
 
 use std::fmt;
 use std::io;

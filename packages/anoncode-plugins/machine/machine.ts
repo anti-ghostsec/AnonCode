@@ -7,7 +7,7 @@
  * the real address. `vpnDown` says so, and `networkCommand` spots the shell commands that would connect.
  */
 import { existsSync, readFileSync, statfsSync, statSync } from "node:fs"
-import { availableParallelism, homedir, networkInterfaces, tmpdir } from "node:os"
+import { availableParallelism, freemem, totalmem, homedir, networkInterfaces, tmpdir } from "node:os"
 import { join } from "node:path"
 
 export type Place = { label: string; path: string; dev?: number; free?: number; total?: number }
@@ -61,7 +61,7 @@ export function measure(work: string): Snapshot {
       places.push({ label, path, dev: statSync(path).dev, free: fs.bavail * fs.bsize, total: fs.blocks * fs.bsize })
     } catch {}
   }
-  let memory: Snapshot["memory"]
+  let memory: Snapshot["memory"] = process.platform === "win32" ? { available: freemem(), total: totalmem() } : undefined
   try {
     const info = readFileSync("/proc/meminfo", "utf8")
     const kb = (key: string) => Number(info.match(new RegExp(`^${key}:\\s+(\\d+)`, "m"))?.[1]) * 1024

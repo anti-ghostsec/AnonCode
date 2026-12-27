@@ -129,6 +129,8 @@ const SANDBOX_CACHE: &str = "/cache";
 /// The user's own plugins (`.anoncode/plugins`), read-only.
 const SANDBOX_PLUGINS: &str = "/opt/anoncode-plugins";
 
+const BUN: &str = if cfg!(windows) { "bun.exe" } else { "bun" };
+
 /// Settings shared by every project, sealed in the app's vault.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -192,10 +194,11 @@ impl Default for Settings {
             providers: Vec::new(),
             model: None,
             known: Vec::new(),
-            sandbox: true,
+            // The sandbox is a Linux one. Without it the agent asks before it does anything.
+            sandbox: cfg!(unix),
             web_fetch: Access::Off,
             web_search: Access::Off,
-            approvals: Approvals::Auto,
+            approvals: if cfg!(unix) { Approvals::Auto } else { Approvals::Ask },
             focus: true,
             focus_share: 60,
             focus_draft: FocusDraft::Model,
@@ -568,7 +571,7 @@ impl Manager {
         let exe = std::env::current_exe().unwrap_or_default();
         let bwrap = ["/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap"].into_iter().map(PathBuf::from).find(|p| p.is_file());
         let settings = self.settings().unwrap_or_default();
-        let sandboxed = self.cfg.server_command.is_empty() && settings.sandbox && std::env::var_os("ANONCODE_NO_SANDBOX").is_none();
+        let sandboxed = cfg!(unix) && self.cfg.server_command.is_empty() && settings.sandbox && std::env::var_os("ANONCODE_NO_SANDBOX").is_none();
         if sandboxed && bwrap.is_none() {
             return Err(other("the agent runs in a sandbox, and bubblewrap (bwrap) isn't installed. Install it (Debian: apt install bubblewrap), or turn the sandbox off in Settings."));
         }
@@ -585,7 +588,7 @@ impl Manager {
         let tools: Vec<&str> = TOOLCHAINS.iter().copied().filter(|t| home_dir.join(t).exists()).collect();
         let mut path: Vec<String> = Vec::new();
         // A release has its own Bun in bin/, first so it's the one used.
-        if self.cfg.root.join("bin/bun").is_file() {
+        if self.cfg.root.join("bin").join(BUN).is_file() {
             path.push(code.join("bin").to_string_lossy().into_owned());
         }
         for t in [".local/bin", ".cargo/bin", ".bun/bin"] {
@@ -593,7 +596,9 @@ impl Manager {
                 path.push(if sandboxed { format!("{SANDBOX_TOOLS}/{t}") } else { home_dir.join(t).to_string_lossy().into_owned() });
             }
         }
-        path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        if cfg!(unix) {
+            path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        }
         // Without the sandbox, every other folder on the person's own PATH too, after these.
         if !sandboxed {
             for dir in std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default() {
@@ -675,8 +680,12 @@ impl Manager {
         if let Some(steps) = std::env::var("ANONCODE_AGENT_STEPS").ok().and_then(|v| v.parse::<u32>().ok()) {
             config["agents"]["build"] = serde_json::json!({ "steps": steps });
         }
+        #[cfg(windows)]
+        if let Some(bash) = crate::windows::git_bash() {
+            config["shell"] = serde_json::json!(bash);
+        }
         let mut env: Vec<(String, String)> = vec![
-            ("PATH".into(), path.join(":")),
+            ("PATH".into(), path.join(if cfg!(windows) { ";" } else { ":" })),
             // Without the sandbox the agent works as the person, in their own home:
             // their git settings, GitHub login and SSH keys are where git, gh and
             // ssh look. Its own data stays in the project (the XDG folders below).
@@ -702,6 +711,12 @@ impl Manager {
         ];
         if !sandboxed {
             env.extend(own_environment(&home_dir));
+            #[cfg(windows)]
+            {
+                env.extend(crate::windows::system_environment());
+                let tmp = paths.scratch.join("tmp").to_string_lossy().into_owned();
+                env.extend([("TEMP".to_string(), tmp.clone()), ("TMP".to_string(), tmp)]);
+            }
         }
         env.extend(git_never_waits());
         // For testing how stuck commands are handled: shorter limits.
@@ -759,6 +774,10 @@ impl Manager {
         }
 
         let mut argv = self.cfg.server_command.clone();
+        #[cfg(windows)]
+        if argv.is_empty() {
+            crate::windows::install_dependencies(&self.cfg.root)?;
+        }
         if argv.is_empty() {
             argv = ["bun", "run", "--cwd"].map(String::from).to_vec();
             argv.push(code.join("packages/cli").to_string_lossy().into_owned());
@@ -766,6 +785,7 @@ impl Manager {
         }
         argv.extend(["--port".to_string(), port.to_string(), "--hostname".into(), "127.0.0.1".into()]);
 
+        #[cfg_attr(not(unix), allow(unused))]
         let mut args_fd: Option<i32> = None;
         let mut cmd = if sandboxed {
             let mut c = Command::new(bwrap.unwrap());
@@ -786,7 +806,10 @@ impl Manager {
             }
             // A neutral user and machine name: the real ones are not the
             // agent's business, and it would pass them on to the model.
+            #[cfg(unix)]
             let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            #[cfg(not(unix))]
+            let (uid, gid) = (0, 0);
             let ids = paths.scratch.join("ids");
             create_private_dir(&ids)?;
             fs::write(ids.join("passwd"), format!("root:x:0:0:root:/root:/bin/sh\nagent:x:{uid}:{gid}:agent:{SANDBOX_HOME}:/bin/sh\nnobody:x:65534:65534:nobody:/:/usr/sbin/nologin\n"))?;
@@ -848,7 +871,10 @@ impl Manager {
             }
             let fd = args_pipe(zeroize::Zeroizing::new(setenv))?;
             add(&["--args", &fd.to_string()]);
-            args_fd = Some(fd);
+            #[cfg_attr(not(unix), allow(unused))]
+            {
+                args_fd = Some(fd);
+            }
             a.push("--".into());
             c.args(&a).args(&argv);
             c.env_clear();
@@ -858,7 +884,7 @@ impl Manager {
             c.args(&argv[1..]).env_clear().envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
             if self.cfg.server_command.is_empty() {
                 // bun is looked up on the agent's PATH.
-                if let Some(bun) = path.iter().map(|d| Path::new(d).join("bun")).find(|p| p.is_file()) {
+                if let Some(bun) = path.iter().map(|d| Path::new(d).join(BUN)).find(|p| p.is_file()) {
                     c = Command::new(bun);
                     c.args(&argv[1..]).env_clear().envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
                 }
@@ -893,11 +919,19 @@ impl Manager {
                 });
             }
         }
+        #[cfg(windows)]
+        crate::windows::hide_console(&mut cmd);
         let spawned = spawn_lasting(cmd);
+        #[cfg(unix)]
         if let Some(fd) = args_fd {
             unsafe { libc::close(fd) };
         }
         let mut child = spawned.map_err(|e| other(format!("could not start the agent server: {e}")))?;
+        #[cfg(windows)]
+        if let Err(e) = crate::windows::tie_to_app(&child) {
+            let _ = child.kill();
+            return Err(other(format!("could not start the agent server safely: {e}")));
+        }
         fs::write(paths.run.join("server.pid"), child.id().to_string())?;
 
         let basic = B64.encode(format!("opencode:{password}"));
@@ -1016,6 +1050,7 @@ impl Manager {
 /// A pipe holding `data`, written by a short-lived thread so a large
 /// environment can't fill the pipe and block. Returns the read end
 /// (close-on-exec; the child clears that flag for itself).
+#[cfg(unix)]
 fn args_pipe(data: zeroize::Zeroizing<Vec<u8>>) -> std::io::Result<i32> {
     use std::os::fd::FromRawFd;
     let mut fds = [0i32; 2];
@@ -1028,6 +1063,11 @@ fn args_pipe(data: zeroize::Zeroizing<Vec<u8>>) -> std::io::Result<i32> {
         let _ = write.write_all(&data);
     });
     Ok(fds[0])
+}
+
+#[cfg(not(unix))]
+fn args_pipe(_data: zeroize::Zeroizing<Vec<u8>>) -> std::io::Result<i32> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// Starts `cmd` from a thread that runs for the app's whole life. Linux ties
@@ -1057,6 +1097,9 @@ fn spawn_lasting(cmd: Command) -> std::io::Result<Child> {
 }
 
 fn stop(child: &mut Child) {
+    // Windows has no polite signal for a program without a window. The agent's database is made to survive this.
+    #[cfg(windows)]
+    crate::windows::end_tree(child);
     #[cfg(unix)]
     unsafe {
         libc::killpg(child.id() as i32, libc::SIGTERM);
