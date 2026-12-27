@@ -2194,12 +2194,12 @@ impl App {
             ui.allocate_ui_with_layout(egui::vec2(ui.available_width(), height), Layout::top_down(Align::Min), |ui| {
                 // Model, providers, loop.
                 ui.horizontal(|ui| {
-                    let shown = tab.model.as_ref().map(|(p, m)| format!("{p} / {m}")).unwrap_or_else(|| if tab.models.is_empty() { "No model: add a provider key in Settings".into() } else { "Choose a model".into() });
+                    let shown = tab.model.as_ref().map(|(p, m)| format!("{p} / {m}{}", model_size(p, m))).unwrap_or_else(|| if tab.models.is_empty() { "No model: add a provider key in Settings".into() } else { "Choose a model".into() });
                     let before = tab.model.clone();
                     egui::ComboBox::from_id_salt("model").selected_text(clip(&shown, 46)).width(300.0).height(420.0).show_ui(ui, |ui| {
                         for m in &tab.models {
                             let pair = (text(m, "providerID"), text(m, "id"));
-                            let label = format!("{} / {}", pair.0, m["name"].as_str().unwrap_or(&pair.1));
+                            let label = format!("{} / {}{}", pair.0, m["name"].as_str().unwrap_or(&pair.1), model_size(&pair.0, &pair.1));
                             if ui.selectable_label(tab.model.as_ref() == Some(&pair), label).clicked() {
                                 tab.model = Some(pair);
                             }
@@ -2987,7 +2987,7 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
                         let body = cleaned.as_str();
                         if !body.trim().is_empty() {
                             egui::CollapsingHeader::new(RichText::new("Thinking").weak().small()).id_salt(("think", i)).show(ui, |ui| {
-                                copy_menu(ui.label(RichText::new(body).weak()), body);
+                                chat_label(ui, egui::Label::new(RichText::new(body).weak()), body);
                             });
                         }
                     }
@@ -3014,7 +3014,7 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
             };
             egui::CollapsingHeader::new(fit(ui, RichText::new(format!("{happened}{label}")).weak().small())).id_salt("note").show(ui, |ui| {
                 let body = m["text"].as_str().unwrap_or("");
-                copy_menu(ui.label(RichText::new(body).weak()), body);
+                chat_label(ui, egui::Label::new(RichText::new(body).weak()), body);
             });
         }
         "shell" => {
@@ -3053,19 +3053,36 @@ fn message(ui: &mut Ui, m: &Value, live: &BTreeMap<(String, u64), (bool, String)
     ui.add_space(4.0);
 }
 
-/// The right-click menu on selected chat text.
+/// The size of a model whose name leaves it out, to show after the name.
+fn model_size(provider: &str, model: &str) -> &'static str {
+    match (provider, model) {
+        ("venice", "gemma-4-uncensored") => " (26B MoE)",
+        _ => "",
+    }
+}
+
+/// Selecting and copying chat text.
 ///
-/// In egui any press on a label starts a new selection, the right button
-/// too, so a right-click would wipe out what was selected. This sees the
-/// window's input before egui does: a right-click inside the selected chat
-/// text opens this menu instead, and a click on one of its items is taken
-/// here too, so the selection stays as it was.
+/// egui can select text in labels by itself, but it loses the selection
+/// once either end is scrolled out of view, copies the whole text when
+/// nothing was dragged over, and keeps the selection of a chat that is no
+/// longer on screen. So the chat keeps its own: what [`chat_label`] draws
+/// is selected here, and only what is highlighted is ever copied.
+///
+/// It also shows the right-click menu on selected text, as a press would
+/// otherwise start a new selection.
 #[derive(Default)]
 struct Selected {
-    /// The selected text, as egui last reported it.
+    /// Chat text laid out last frame, top to bottom.
+    labels: Vec<Drawn>,
+    /// Where the selection was started, and where it was dragged to.
+    held: Option<(End, End)>,
+    /// The primary button is still down after starting a selection.
+    dragging: bool,
+    /// The selected text as last read, for when an end of it is folded away.
     last: String,
-    /// Chat text drawn last frame: where, and all of it.
-    labels: Vec<(egui::Rect, String)>,
+    /// The project and chat on screen: another one starts with nothing selected.
+    page: (String, String),
     menu: Option<CopyMenu>,
     /// Text to put on the clipboard this frame.
     copy: Option<String>,
@@ -3073,19 +3090,143 @@ struct Selected {
     swallow: Option<egui::PointerButton>,
     /// Ctrl+A outside a text box: the whole chat is selected.
     all: bool,
-    /// The chat selection as it last stood. egui drops a selection once
-    /// the text at either end of it is scrolled out of view (or pushed out
-    /// by a reply coming in); it is put back from here, so it is still
-    /// there to copy, and still shown when scrolled back.
-    kept: Option<egui::text_selection::LabelSelectionState>,
-    /// A press or Escape this frame: the selection was let go of on purpose.
-    forget: bool,
+}
+
+/// One piece of chat text as drawn.
+struct Drawn {
+    id: egui::Id,
+    /// The visible part only: what scrolled out of view is clipped away.
+    rect: egui::Rect,
+    /// All of the message or code it belongs to.
+    whole: String,
+    pos: egui::Pos2,
+    galley: Arc<egui::Galley>,
+    painter: egui::Painter,
+    /// Kept free under the text, for the highlight.
+    under: egui::layers::ShapeIdx,
+}
+
+/// One end of a selection: a place in one piece of chat text.
+#[derive(Clone)]
+struct End {
+    id: egui::Id,
+    galley: Arc<egui::Galley>,
+    /// In characters.
+    at: usize,
+}
+
+impl End {
+    fn new(label: &Drawn, at: usize) -> End {
+        End { id: label.id, galley: label.galley.clone(), at }
+    }
 }
 
 impl Selected {
     fn all_text(&self) -> String {
-        self.labels.iter().map(|(_, t)| t.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n")
+        self.labels.iter().map(|l| l.whole.trim()).filter(|t| !t.is_empty()).collect::<Vec<_>>().join("\n\n")
     }
+
+    fn clear(&mut self) {
+        self.held = None;
+        self.dragging = false;
+        self.last.clear();
+        self.all = false;
+    }
+
+    /// Which label an end is in now. A reply still coming in grows, and is
+    /// drawn anew once it is stored, so the text decides where the id can't.
+    fn find(&self, end: &End) -> Option<usize> {
+        let text = end.galley.text();
+        let same = |l: &Drawn| Arc::ptr_eq(&l.galley, &end.galley) || l.galley.text() == text;
+        let grown = |l: &Drawn| l.galley.text().starts_with(chars(text, 0, end.at));
+        self.labels
+            .iter()
+            .position(|l| l.id == end.id && same(l))
+            .or_else(|| self.labels.iter().position(|l| l.id == end.id && end.at > 0 && grown(l)))
+            .or_else(|| self.labels.iter().position(same))
+    }
+
+    /// The selected part of each label, first to last: label, from, to.
+    fn parts(&self) -> Option<Vec<(usize, usize, usize)>> {
+        let (a, b) = self.held.as_ref()?;
+        let (a, b) = ((self.find(a)?, a.at), (self.find(b)?, b.at));
+        let (from, to) = (a.min(b), a.max(b));
+        Some(
+            (from.0..=to.0)
+                .map(|i| {
+                    let start = if i == from.0 { from.1 } else { 0 };
+                    let end = if i == to.0 { to.1 } else { self.labels[i].galley.text().chars().count() };
+                    (i, start, end)
+                })
+                .filter(|(_, start, end)| start < end)
+                .collect(),
+        )
+    }
+
+    /// The text to copy: exactly what is highlighted, or nothing.
+    fn text(&self) -> String {
+        if self.all {
+            return self.all_text();
+        }
+        if self.held.is_none() {
+            return String::new();
+        }
+        let Some(parts) = self.parts() else { return self.last.clone() };
+        parts.iter().map(|&(i, start, end)| chars(self.labels[i].galley.text(), start, end)).collect::<Vec<_>>().join("\n\n")
+    }
+
+    /// The place in the chat text nearest to a point.
+    fn nearest(&self, at: egui::Pos2) -> Option<End> {
+        let seen = || self.labels.iter().filter(|l| l.rect.is_positive());
+        let label = seen().filter(|l| l.rect.top() <= at.y).last().or_else(|| seen().next())?;
+        Some(End::new(label, label.galley.cursor_from_pos(at - label.pos).index.0))
+    }
+
+    /// A press on a label: a new selection, or with Shift the end of the
+    /// one there is. Two clicks take the word, three the line.
+    fn press(&mut self, id: egui::Id, at: egui::Pos2, clicks: u8, shift: bool) {
+        let Some(label) = self.labels.iter().find(|l| l.id == id) else { return };
+        let spot = label.galley.cursor_from_pos(at - label.pos).index.0;
+        let end = End::new(label, spot);
+        self.dragging = clicks == 1;
+        let kept = self.held.take().filter(|_| shift);
+        self.held = Some(match kept {
+            Some((start, _)) => (start, end),
+            None => {
+                let (from, to) = match clicks {
+                    1 => (spot, spot),
+                    2 => word_at(label.galley.text(), spot),
+                    _ => line_at(label.galley.text(), spot),
+                };
+                (End::new(label, from), End::new(label, to))
+            }
+        });
+    }
+}
+
+/// The characters of `text` from one place to another.
+fn chars(text: &str, from: usize, to: usize) -> &str {
+    let byte = |n: usize| text.char_indices().nth(n).map(|(i, _)| i).unwrap_or(text.len());
+    &text[byte(from)..byte(to.max(from))]
+}
+
+fn word_at(text: &str, at: usize) -> (usize, usize) {
+    let all: Vec<char> = text.chars().collect();
+    let word = |c: char| c.is_alphanumeric() || c == '_' || c == '\'';
+    let at = at.min(all.len());
+    let from = at - all[..at].iter().rev().take_while(|c| word(**c)).count();
+    let to = at + all[at..].iter().take_while(|c| word(**c)).count();
+    if from == to {
+        return (at, (at + 1).min(all.len()));
+    }
+    (from, to)
+}
+
+fn line_at(text: &str, at: usize) -> (usize, usize) {
+    let all: Vec<char> = text.chars().collect();
+    let at = at.min(all.len());
+    let from = at - all[..at].iter().rev().take_while(|c| **c != '\n').count();
+    (from, at + all[at..].iter().take_while(|c| **c != '\n').count())
 }
 
 #[derive(Clone)]
@@ -3104,8 +3245,7 @@ impl egui::plugin::Plugin for Selected {
 
     fn input_hook(&mut self, ctx: &egui::Context, input: &mut egui::RawInput) {
         use egui::{Event, PointerButton};
-        let selected = self.all || (!self.last.is_empty() && ctx.with_plugin(|l: &mut egui::text_selection::LabelSelectionState| l.has_selection()).unwrap_or(false));
-        let in_text_box = ctx.memory(|m| m.focused().is_some());
+        let in_text_box = ctx.text_edit_focused();
         let mut keep = Vec::with_capacity(input.events.len());
         for event in std::mem::take(&mut input.events) {
             match &event {
@@ -3114,45 +3254,48 @@ impl egui::plugin::Plugin for Selected {
                     continue;
                 }
                 Event::Key { key: egui::Key::A, pressed: true, modifiers, .. } if (modifiers.ctrl || modifiers.command) && !in_text_box && !self.labels.is_empty() => {
+                    self.clear();
                     self.all = true;
                     ctx.with_plugin(|l: &mut egui::text_selection::LabelSelectionState| l.clear_selection());
                     ctx.request_repaint();
                     continue;
                 }
-                Event::Copy | Event::Cut if self.all && !in_text_box => {
-                    self.copy = Some(self.all_text());
+                Event::Copy | Event::Cut if !in_text_box && (self.all || self.held.is_some()) => {
+                    self.copy = Some(self.text()).filter(|t| !t.is_empty());
                     continue;
                 }
-                // egui copies only the selected text it draws: none, while the
-                // selection is out of view. The same text either way.
-                Event::Copy | Event::Cut if selected && !in_text_box => self.copy = Some(self.last.clone()),
-                Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. } if selected => {
-                    if let Some((_, whole)) = self.labels.iter().find(|(r, _)| r.contains(*pos)) {
-                        let chosen = if self.all { self.all_text() } else { self.last.clone() };
-                        self.menu = Some(CopyMenu { at: *pos, selected: chosen, whole: whole.clone(), items: [egui::Rect::NOTHING; 2] });
+                Event::PointerButton { pos, button: PointerButton::Secondary, pressed: true, .. } => {
+                    let selected = self.text();
+                    if let Some(label) = self.labels.iter().find(|l| !selected.is_empty() && l.rect.contains(*pos) && ctx.layer_id_at(*pos) == Some(l.painter.layer_id())) {
+                        self.menu = Some(CopyMenu { at: *pos, selected, whole: label.whole.clone(), items: [egui::Rect::NOTHING; 2] });
                         self.swallow = Some(PointerButton::Secondary);
                         continue;
                     }
                 }
-                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if self.menu.is_some() => {
-                    let menu = self.menu.take().unwrap();
-                    if let Some(i) = menu.items.iter().position(|r| r.contains(*pos)) {
-                        self.copy = Some(if i == 0 { menu.selected } else { menu.whole });
-                        self.swallow = Some(PointerButton::Primary);
-                        continue;
+                Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers } => {
+                    if let Some(menu) = self.menu.take() {
+                        if let Some(i) = menu.items.iter().position(|r| r.contains(*pos)) {
+                            self.copy = Some(if i == 0 { menu.selected } else { menu.whole });
+                            self.swallow = Some(PointerButton::Primary);
+                            continue;
+                        }
                     }
-                    self.all = false;
-                    self.forget = true;
+                    // A press on chat text starts the next one, in `chat_label`.
+                    if modifiers.shift {
+                        self.all = false;
+                        // Beside a line, its end counts, as in any editor.
+                        let beside = self.labels.iter().any(|l| l.rect.y_range().contains(pos.y) && l.painter.clip_rect().contains(*pos) && ctx.layer_id_at(*pos) == Some(l.painter.layer_id()));
+                        if let Some((end, (start, _))) = self.nearest(*pos).filter(|_| beside).zip(self.held.take_if(|_| beside)) {
+                            self.held = Some((start, end));
+                        }
+                    } else {
+                        self.clear();
+                    }
                 }
-                Event::PointerButton { pressed: true, button: PointerButton::Primary, .. } => {
-                    self.all = false;
-                    self.forget = true;
-                }
-                Event::Text(_) => self.all = false,
+                Event::Text(_) => self.clear(),
                 Event::Key { key: egui::Key::Escape, pressed: true, .. } => {
                     self.menu = None;
-                    self.all = false;
-                    self.forget = true;
+                    self.clear();
                 }
                 Event::MouseWheel { .. } => self.menu = None,
                 _ => {}
@@ -3166,37 +3309,52 @@ impl egui::plugin::Plugin for Selected {
         self.labels.clear();
     }
 
-    /// Keeps the chat selection through scrolling, and shows the whole
-    /// chat as selected when it is.
+    /// Follows the drag and shows what is selected.
     fn on_end_pass(&mut self, ui: &mut Ui) {
-        let forget = std::mem::take(&mut self.forget);
-        let dragging = ui.input(|i| i.pointer.any_down());
-        ui.ctx().with_plugin(|l: &mut egui::text_selection::LabelSelectionState| {
-            if l.has_selection() {
-                if !dragging {
-                    self.kept = Some(l.clone());
-                }
-            } else if forget || self.all {
-                self.kept = None;
-            } else if let Some(kept) = self.kept.as_ref().filter(|_| !dragging) {
-                *l = kept.clone();
-            }
+        let (down, released, at, clicked, shift) = ui.input(|i| {
+            let p = &i.pointer;
+            (p.primary_down(), p.primary_released(), p.interact_pos(), p.primary_clicked() && !p.button_double_clicked(egui::PointerButton::Primary) && !p.button_triple_clicked(egui::PointerButton::Primary), i.modifiers.shift)
         });
-        if !self.all {
+        // Other text in the window is egui's to select. A plain click there
+        // selects nothing, but egui would copy all of it.
+        if clicked && !shift {
+            ui.ctx().with_plugin(|l: &mut egui::text_selection::LabelSelectionState| l.clear_selection());
+        }
+        if self.dragging && (down || released) {
+            if let Some((end, (start, _))) = at.and_then(|at| self.nearest(at)).zip(self.held.take()) {
+                self.held = Some((start, end));
+            }
+        }
+        self.dragging &= down;
+        let color = ui.visuals().selection.bg_fill;
+        if self.all {
+            for label in self.labels.iter().filter(|l| l.rect.is_positive()) {
+                label.painter.set(label.under, egui::Shape::rect_filled(label.rect, 2.0, color));
+            }
             return;
         }
-        let color = ui.visuals().selection.bg_fill.gamma_multiply(0.45);
-        let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::unique("anoncode-select-all")));
-        for (rect, _) in self.labels.iter().filter(|(r, _)| r.is_positive()) {
-            painter.rect_filled(*rect, 2.0, color);
-        }
-    }
-
-    fn output_hook(&mut self, _ctx: &egui::Context, output: &mut egui::FullOutput) {
-        for command in &output.platform_output.commands {
-            if let egui::OutputCommand::TextSelectionSettled(text) = command {
-                self.last = text.clone();
+        let Some(parts) = self.parts() else { return };
+        self.last = self.text();
+        for (i, start, end) in parts {
+            let label = &self.labels[i];
+            if !label.rect.is_positive() {
+                continue;
             }
+            let mut first = 0;
+            let mut shapes = Vec::new();
+            for row in &label.galley.rows {
+                let (seen, all) = (row.char_count_excluding_newline().0, row.char_count_including_newline().0);
+                let (from, to) = (start.max(first), end.min(first + all));
+                if from < to {
+                    let x = |n: usize| row.pos.x + row.x_offset(egui::text::CharIndex((n - first).min(seen)));
+                    // A selected line end shows as a little more than the text.
+                    let more = if to > first + seen { row.height() / 3.0 } else { 0.0 };
+                    let rect = egui::Rect::from_min_max(egui::pos2(x(from), row.min_y()), egui::pos2(x(to) + more, row.max_y()));
+                    shapes.push(egui::Shape::rect_filled(rect.translate(label.pos.to_vec2()), 0.0, color));
+                }
+                first += all;
+            }
+            label.painter.set(label.under, egui::Shape::Vec(shapes));
         }
     }
 }
@@ -3231,10 +3389,41 @@ fn selected_menu(ctx: &egui::Context) {
 
 /// Chat text: drag to select, then Ctrl+C or right-click to copy. Without
 /// a selection the right-click menu copies all of it.
-fn copy_menu(response: egui::Response, whole: &str) {
-    // The visible part only: what scrolled out of view is clipped away.
-    let rect = response.interact_rect;
-    response.ctx.with_plugin(|s: &mut Selected| s.labels.push((rect, whole.to_string())));
+fn chat_label(ui: &mut Ui, label: egui::Label, whole: &str) {
+    let (pos, galley, response) = label.selectable(true).layout_in_ui(ui);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::accesskit::Role::Label, ui.is_enabled(), galley.text()));
+    let under = ui.painter().add(egui::Shape::Noop);
+    if ui.is_rect_visible(response.rect) {
+        ui.painter().galley(pos, galley.clone(), ui.visuals().text_color());
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+    let drawn = Drawn { id: response.id, rect: response.interact_rect, whole: whole.to_string(), pos, galley, painter: ui.painter().clone(), under };
+    let press = ui.input(|i| i.pointer.primary_pressed().then(|| (i.pointer.interact_pos(), i.modifiers.shift)));
+    let pressed = press.filter(|_| response.is_pointer_button_down_on()).and_then(|(at, shift)| Some((at?, shift)));
+    let clicks = if response.triple_clicked() { 3 } else if response.double_clicked() { 2 } else { 1 };
+    let released = response.interact_pointer_pos().filter(|_| clicks > 1);
+    let from_here = ui.ctx().with_plugin(|s: &mut Selected| {
+        s.labels.push(drawn);
+        if let Some((at, shift)) = pressed {
+            s.press(response.id, at, 1, shift);
+        }
+        // egui counts clicks as the button comes up.
+        if let Some(at) = released {
+            s.press(response.id, at, clicks, false);
+        }
+        s.dragging && s.held.as_ref().is_some_and(|(start, _)| start.id == response.id)
+    });
+    // Dragged past the edge of the chat: scroll on.
+    if let (Some(true), Some(at)) = (from_here, ui.input(|i| i.pointer.interact_pos())) {
+        let view = ui.clip_rect();
+        let past = (at.y - view.bottom()).max(0.0) + (at.y - view.top()).min(0.0);
+        if past != 0.0 {
+            ui.scroll_with_delta(egui::vec2(0.0, -past.clamp(-40.0, 40.0)));
+            ui.ctx().request_repaint();
+        }
+    }
     response.context_menu(|ui| {
         if ui.button("Copy all of this").clicked() {
             ui.ctx().copy_text(whole.to_string());
@@ -3455,7 +3644,7 @@ fn live_part(ui: &mut Ui, ordinal: u64, reasoning: bool, body: &str) {
             egui::CollapsingHeader::new(RichText::new(format!("Thinking…  ({words} words)")).weak().small())
                 .id_salt(("think", ordinal as usize))
                 .show(ui, |ui| {
-                    copy_menu(ui.label(RichText::new(body).weak()), body);
+                    chat_label(ui, egui::Label::new(RichText::new(body).weak()), body);
                 });
         }
         return;
@@ -3872,7 +4061,7 @@ fn code_box(ui: &mut Ui, shown: &str, whole: &str, small: bool) {
                 if small {
                     text = text.small();
                 }
-                copy_menu(ui.add(egui::Label::new(text).wrap().selectable(true)), whole);
+                chat_label(ui, egui::Label::new(text).wrap(), whole);
             });
         });
     });
@@ -3887,7 +4076,8 @@ fn prose(ui: &mut Ui, body: &str) {
             let code = chunk.split_once('\n').map(|(_, rest)| rest).unwrap_or(chunk).trim_end();
             code_box(ui, code, code, false);
         } else if !chunk.trim().is_empty() {
-            copy_menu(ui.add(egui::Label::new(inline(ui, chunk.trim_matches('\n'))).wrap().selectable(true)), body);
+            let text = inline(ui, chunk.trim_matches('\n'));
+            chat_label(ui, egui::Label::new(text).wrap(), body);
         }
     }
 }
@@ -3948,6 +4138,15 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let chat = self.tabs.get(&self.selected).map(|t| t.shared.session.lock().unwrap().clone()).unwrap_or_default();
+        let page = (self.selected.clone(), chat);
+        ui.ctx().with_plugin(|s: &mut Selected| {
+            if s.page != page {
+                s.page = page;
+                s.menu = None;
+                s.clear();
+            }
+        });
         selected_menu(ui.ctx());
         picture_viewer(ui.ctx());
         // A word added to the spellcheck dictionary last frame: kept with the settings.
@@ -4115,8 +4314,9 @@ mod selftest {
 
     pub fn step(app: &mut App, ctx: &egui::Context) {
         let Some(line) = app.script.steps.get(app.script.at).cloned() else { return };
-        ctx.request_repaint_after(Duration::from_millis(150));
         let (word, rest) = line.split_once(' ').unwrap_or((&line, ""));
+        // Two clicks have to come close together to count as a double-click.
+        ctx.request_repaint_after(Duration::from_millis(if word == "mouse" { 0 } else { 150 }));
         let first = !std::mem::replace(&mut app.script.started, true);
         if first {
             app.script.since = Instant::now();
@@ -4474,6 +4674,65 @@ mod selftest {
 mod slim_tests {
     use super::*;
     use serde_json::json;
+
+    /// Presses, moves and copies over two pieces of chat text, 200 points
+    /// apart, and returns what each copy put on the clipboard.
+    fn copied(frames: Vec<Vec<egui::Event>>) -> Vec<String> {
+        let ctx = egui::Context::default();
+        ctx.add_plugin(Selected::default());
+        let mut got = Vec::new();
+        for (n, events) in std::iter::once(Vec::new()).chain(frames).enumerate() {
+            let input = egui::RawInput { events, time: Some(n as f64 * 0.05), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(600.0, 400.0))), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| {
+                selected_menu(ui.ctx());
+                chat_label(ui, egui::Label::new("first piece"), "all of the first");
+                ui.add_space(200.0);
+                chat_label(ui, egui::Label::new("second piece"), "all of the second");
+            });
+            out.textures_delta.clear();
+            got.extend(out.platform_output.commands.into_iter().filter_map(|c| match c {
+                egui::OutputCommand::CopyText(text) => Some(text),
+                _ => None,
+            }));
+        }
+        got
+    }
+
+    #[test]
+    fn only_highlighted_chat_text_is_copied() {
+        let at = |x: f32, y: f32| egui::pos2(x, y);
+        let go = |p| vec![egui::Event::PointerMoved(p)];
+        let button = |pos, pressed| vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }];
+        let copy = || vec![egui::Event::Copy];
+        let (left, right) = (at(1.0, 8.0), at(500.0, 8.0));
+
+        let dragged = vec![go(left), button(left, true), go(right), button(right, false), copy()];
+        assert_eq!(copied(dragged), ["first piece"]);
+
+        let low = at(500.0, 230.0);
+        let both = vec![go(left), button(left, true), go(low), button(low, false), copy()];
+        assert_eq!(copied(both), ["first piece\n\nsecond piece"]);
+
+        let click = |p| vec![go(p), button(p, true), button(p, false)];
+        let mut clicked = click(at(20.0, 8.0));
+        clicked.push(copy());
+        assert!(copied(clicked).is_empty(), "a click selects nothing");
+
+        let mut twice = click(at(12.0, 8.0));
+        twice.extend(click(at(12.0, 8.0)));
+        twice.push(copy());
+        assert_eq!(copied(twice), ["first"]);
+
+        let mut let_go = vec![go(left), button(left, true), go(right), button(right, false)];
+        let_go.extend(click(at(20.0, 8.0)));
+        let_go.push(copy());
+        assert!(copied(let_go).is_empty(), "the next click lets go of it");
+
+        let shift = |p, pressed| vec![egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::SHIFT }];
+        let mut longer = click(left);
+        longer.extend([go(right), shift(right, true), shift(right, false), copy()]);
+        assert_eq!(copied(longer), ["first piece"], "shift-click selects up to there");
+    }
 
     #[test]
     fn typing_with_no_field_chosen_is_caught() {
