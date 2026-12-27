@@ -189,6 +189,31 @@ export function after(guards: State, tool: string, input: unknown, failed: boole
   return { ...guards, failures, poll, recent, checks }
 }
 
+/**
+ * What a command line does, without how its output is looked at: `cd kit && cargo test 2>&1 | grep error` and the same
+ * piped to `tail` are the same work. The folder counts; a command that only reads is no work.
+ */
+export function workOf(command: string, workdir?: unknown) {
+  const all = parts(command)
+  const work = all.filter((part) => works("shell", { command: part }) && !/^(?:tee|less|more|uniq|column|xargs echo)\b/.test(part))
+  if (!work.length) return undefined
+  const folder = all.filter((part) => /^cd\s/.test(part))
+  return [typeof workdir === "string" ? workdir : "", ...folder, ...work].map((part) => part.replace(/\s*(?:&|\d)?>{1,2}\s*[^\s>&]+/g, "").replace(/\s+/g, " ").trim()).join("\n")
+}
+
+/** The reason to refuse a command whose work this chat already has running: twice only makes both slower. */
+export function duplicate(tool: string, input: unknown, running: { command: string; workdir?: unknown; pid?: number; since?: number }[], now = Date.now()) {
+  if (tool !== "shell" && tool !== "bash") return undefined
+  const { command, workdir } = (input ?? {}) as { command?: unknown; workdir?: unknown }
+  const work = typeof command === "string" ? workOf(command, workdir) : undefined
+  const twin = work && running.find((other) => workOf(other.command, other.workdir) === work)
+  if (!twin) return undefined
+  const minutes = twin.since === undefined ? 0 : Math.floor((now - twin.since) / 60_000)
+  const age = minutes ? ` ${minutes} min ago` : ""
+  const stop = twin.pid === undefined ? "" : ` (\`kill -- -${twin.pid}\`)`
+  return `${WAITING} You already started this${age} and it hasn't ended ("${clip(twin.command, 160)}"). Filtering its output another way doesn't make it another command. A second copy makes both slower and can freeze the person's computer. You are woken with its output when it ends, so end your turn now, saying in one line what you are waiting for, or do work that doesn't depend on it. If you want the new one instead, stop the running one first${stop}, then start it.`
+}
+
 /** Whether a call gets on with something: an edit, a helper agent, or a command that does more than read. */
 function works(tool: string, input: unknown) {
   if (tool !== "shell" && tool !== "bash") return ["edit", "write", "patch", "subagent"].includes(tool)

@@ -24,6 +24,7 @@ AnonCode is early. It works against real models, but parts of the window have on
 - A Tasks list shows running and ended commands, how each ended, and its output
 - The agent can ask to be woken when a background command prints something, such as a server's ready line or an error
 - A command that runs long or prints nothing for a minute is moved to the background and the agent is told, so a stuck command can't hold up the chat
+- The agent's commands run at a lower priority than your own programs, and it can't start the same tests or build again while they still run, so heavy work doesn't freeze the computer
 - An agent waiting on a test or build can't burn credits checking on it over and over: after two looks it has to wait. AnonCode watches the command, process or GitHub run itself, without using the model, and wakes the agent when it ends
 - Each step shows in plain words ("Read gui.rs", "Ran cargo test"), and the window asks for attention in the taskbar when a chat finishes or asks something while you're elsewhere (can be turned off)
 - Screenshots and renders the agent looks at show in the chat as pictures; click one to expand it, then zoom with the wheel and drag to move around. The agent renders headless first (the project's own render-to-file, headless Chrome, a private virtual display) and is stopped once before capturing your real screen
