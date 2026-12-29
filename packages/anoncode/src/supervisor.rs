@@ -340,6 +340,9 @@ pub struct Sealed {
     pub skipped: Vec<String>,
 }
 
+/// Where the app's vault keeps each project's unsent message.
+pub const DRAFTS: &str = "drafts";
+
 pub struct Manager {
     cfg: Config,
     projects: Projects,
@@ -410,6 +413,12 @@ impl Manager {
 
     fn app(&self) -> Result<&Store> {
         self.app.as_ref().ok_or_else(|| other("not logged in"))
+    }
+
+    /// The app's vault, where the window keeps messages not sent yet. Whoever
+    /// takes it must drop it on logout, so the key is forgotten.
+    pub fn vault(&self) -> Result<Store> {
+        self.app().cloned()
     }
 
     pub fn settings(&self) -> Result<Settings> {
@@ -979,6 +988,7 @@ impl Manager {
         runspace::wipe(&self.projects.paths(id)?.scratch)?;
         if let Some(app) = &self.app {
             app.remove("keys", id)?;
+            app.remove(DRAFTS, id)?;
         }
         self.projects.delete(id)
     }

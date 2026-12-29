@@ -21,7 +21,8 @@ use zeroize::Zeroize;
 
 use crate::api::Client;
 use crate::credits::Credits;
-use crate::supervisor::{Access, AgentPart, Approvals, Config, ContextMode, FocusDraft, LessonMode, Manager, ProjectView, Provider, Settings};
+use crate::store::Store;
+use crate::supervisor::{DRAFTS, Access, AgentPart, Approvals, Config, ContextMode, FocusDraft, LessonMode, Manager, ProjectView, Provider, Settings};
 use crate::Result;
 
 /// Set by Ctrl+C and friends: close the window, which locks everything.
@@ -37,7 +38,7 @@ enum Msg {
     Done { id: String, result: std::result::Result<String, String> },
     Created(std::result::Result<String, String>),
     /// The login finished: the shared settings, or what went wrong.
-    LoggedIn(std::result::Result<Settings, String>),
+    LoggedIn(std::result::Result<(Settings, Store), String>),
     LoggedOut,
     /// What is left at a provider (`None`: it doesn't say).
     Credits { provider: String, credits: Option<Credits> },
@@ -63,6 +64,8 @@ enum Msg {
     /// A chat was started for a first message.
     Started { id: String, session: String },
     Notice { id: String, text: String },
+    /// A message could not be sent: it goes back in the message box.
+    Unsent { id: String, draft: Draft, error: String },
     /// Stop was clicked again while the agent kept working: restart the
     /// project's agent and close this chat's turn.
     ForceStop { id: String, session: String },
@@ -201,6 +204,45 @@ struct Shared {
 }
 
 /// An unlocked project's chat view.
+/// A message being written: its text and the files to go with it.
+#[derive(Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct Draft {
+    text: String,
+    files: Vec<PathBuf>,
+}
+
+impl Draft {
+    fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.files.is_empty()
+    }
+
+    /// Puts `self`, written earlier, in front of what is in the box now.
+    fn before(mut self, now: Draft) -> Draft {
+        if !now.text.trim().is_empty() && now.text != self.text {
+            let gap = if self.text.trim().is_empty() { "" } else { "\n\n" };
+            self.text = format!("{}{gap}{}", self.text, now.text);
+        }
+        for file in now.files {
+            if !self.files.contains(&file) {
+                self.files.push(file);
+            }
+        }
+        self
+    }
+
+    fn load(store: &Store, id: &str) -> Draft {
+        store.get_json(DRAFTS, id).ok().flatten().unwrap_or_default()
+    }
+
+    fn keep(&self, store: &Store, id: &str) -> Result<()> {
+        if self.is_empty() {
+            return store.remove(DRAFTS, id);
+        }
+        // Not flushed to the disk each time: this runs while the person types.
+        store.put(DRAFTS, id, &zeroize::Zeroizing::new(serde_json::to_vec(self)?))
+    }
+}
+
 struct Tab {
     client: Client,
     shared: Arc<Shared>,
@@ -239,6 +281,9 @@ struct Tab {
     /// `(provider, model)` for new chats and the next message.
     model: Option<(String, String)>,
     composer: String,
+    /// The unsent message as last kept in the app's vault. `None`: what was
+    /// kept has not been put back in the message box yet.
+    kept: Option<Draft>,
     /// Files to send with the next message.
     attachments: Vec<PathBuf>,
     notice: String,
@@ -323,6 +368,9 @@ struct App {
     projects: Vec<ProjectView>,
     selected: String,
     tabs: BTreeMap<String, Tab>,
+    /// The app's vault while logged in, for messages not sent yet, and when they were last kept.
+    vault: Option<Store>,
+    kept_at: std::time::Instant,
     busy: BTreeSet<String>,
     creating: bool,
     new_name: String,
@@ -960,6 +1008,7 @@ impl Tab {
             command_closed: None,
             model,
             composer: String::new(),
+            kept: None,
             attachments: Vec::new(),
             notice: String::new(),
             below: 108.0,
@@ -974,6 +1023,39 @@ impl Tab {
 
     fn session(&self) -> String {
         self.shared.session.lock().unwrap().clone()
+    }
+
+    fn draft(&self) -> Draft {
+        Draft { text: self.composer.clone(), files: self.attachments.clone() }
+    }
+
+    fn set_draft(&mut self, draft: Draft) {
+        self.composer = draft.text;
+        self.attachments = draft.files;
+    }
+
+    /// Puts back the message kept from before, once, then keeps the one in
+    /// the box if it changed. An emptied box is always kept at once, so a
+    /// sent message doesn't come back.
+    fn keep_draft(&mut self, store: &Store, id: &str, due: bool) {
+        let kept = match self.kept.take() {
+            Some(kept) => kept,
+            None => {
+                let kept = Draft::load(store, id);
+                self.set_draft(kept.clone().before(self.draft()));
+                kept
+            }
+        };
+        let same = kept.text == self.composer && kept.files == self.attachments;
+        if same || !(due || (self.composer.is_empty() && self.attachments.is_empty())) {
+            self.kept = Some(kept);
+            return;
+        }
+        let draft = self.draft();
+        if let Err(e) = draft.keep(store, id) {
+            self.notice = format!("Your unsent message could not be saved, so keep a copy of it: {e}");
+        }
+        self.kept = Some(draft);
     }
 
     fn save_prefs(&self) {
@@ -1100,6 +1182,8 @@ impl App {
             set_chosen: String::new(),
             set_key: String::new(),
             tabs: BTreeMap::new(),
+            vault: None,
+            kept_at: std::time::Instant::now(),
             busy: BTreeSet::new(),
             new_name: String::new(),
             new_error: String::new(),
@@ -1215,8 +1299,23 @@ impl App {
         }
     }
 
+    /// Keeps every project's unsent message in the app's vault, so closing,
+    /// locking or a crash doesn't lose it: at most once a second while the
+    /// person types, or right away with `now`.
+    fn keep_drafts(&mut self, now: bool) {
+        let Some(store) = &self.vault else { return };
+        let due = now || self.kept_at.elapsed() >= Duration::from_secs(1);
+        if due {
+            self.kept_at = std::time::Instant::now();
+        }
+        for (id, tab) in &mut self.tabs {
+            tab.keep_draft(store, id, due);
+        }
+    }
+
     /// Restarts every open project's agent with the current settings.
     fn reopen_all(&mut self) {
+        self.keep_drafts(true);
         let ids: Vec<String> = self.tabs.keys().cloned().collect();
         for id in &ids {
             if let Some(tab) = self.tabs.remove(id) {
@@ -1246,6 +1345,7 @@ impl App {
     /// Kills and restarts one project's agent; its new server closes the
     /// stuck chat's turn as stopped instead of resuming it.
     fn force_stop(&mut self, id: &str, session: &str) {
+        self.keep_drafts(true);
         if let Some(tab) = self.tabs.remove(id) {
             tab.shared.stop.store(true, Ordering::SeqCst);
         }
@@ -1285,6 +1385,7 @@ impl App {
         while let Ok(msg) = self.rx.try_recv() {
             match msg {
                 Msg::Projects(list) => {
+                    self.keep_drafts(true);
                     self.projects = list;
                     if !self.projects.iter().any(|p| p.open) {
                         self.started_with = None;
@@ -1350,7 +1451,8 @@ impl App {
                 Msg::LoggedIn(result) => {
                     self.login_busy = false;
                     match result {
-                        Ok(settings) => {
+                        Ok((settings, vault)) => {
+                            self.vault = Some(vault);
                             self.settings = settings;
                             crate::spell::set_own(&self.settings.own_words);
                             self.logged_in = true;
@@ -1366,6 +1468,8 @@ impl App {
                     }
                 }
                 Msg::LoggedOut => {
+                    self.keep_drafts(true);
+                    self.vault = None;
                     for tab in self.tabs.values() {
                         tab.shared.stop.store(true, Ordering::SeqCst);
                     }
@@ -1539,6 +1643,17 @@ impl App {
                         }
                     }
                 },
+                Msg::Unsent { id, draft, error } => {
+                    let Some(tab) = self.tabs.get_mut(&id) else {
+                        // Its project was closed meanwhile: kept for when it is opened again.
+                        if let Some(store) = &self.vault {
+                            let _ = draft.before(Draft::load(store, &id)).keep(store, &id);
+                        }
+                        continue;
+                    };
+                    tab.set_draft(draft.before(tab.draft()));
+                    tab.notice = format!("Not sent, so your message is back in the box: {error}");
+                }
                 Msg::Notice { id, text } => {
                     #[cfg(feature = "selftest")]
                     eprintln!("selftest: notice: {text}");
@@ -1728,7 +1843,7 @@ impl App {
                         let mut m = manager.lock().unwrap();
                         let result = if setup { m.setup(&pass) } else { m.login(&pass) };
                         pass.zeroize();
-                        let result = result.and_then(|()| m.settings()).map_err(|e| match e {
+                        let result = result.and_then(|()| Ok((m.settings()?, m.vault()?))).map_err(|e| match e {
                             crate::Error::WrongPassphrase => "Wrong passphrase.".to_string(),
                             other => other.to_string(),
                         });
@@ -2701,7 +2816,9 @@ impl App {
                         let (client, session, model, tx2, id2) = (tab.client.clone(), tab.session(), tab.model.clone(), tx.clone(), id.clone());
                         // Files go with a message; a command keeps them for the next one.
                         let files = if command.is_none() { std::mem::take(&mut tab.attachments) } else { Vec::new() };
+                        let (unsent, tx3, id3) = (Draft { text: message.clone(), files: files.clone() }, tx.clone(), id.clone());
                         request(&tx, &ctx, &id, move || {
+                            let send = || {
                             let session = if session.is_empty() {
                                 let created = client.create_session(model.as_ref().map(|(p, m)| (p.as_str(), m.as_str())))?;
                                 let sid = text(&created, "id");
@@ -2714,6 +2831,16 @@ impl App {
                                 Some((name, args)) => client.command(&session, &name, &args)?,
                                 None => client.prompt(&session, &message, &files)?,
                             }
+                            Ok(session)
+                            };
+                            let session = match send() {
+                                Ok(session) => session,
+                                Err(error) => {
+                                    let error: String = error;
+                                    let _ = tx3.send(Msg::Unsent { id: id3, draft: unsent, error });
+                                    return Ok(());
+                                }
+                            };
                             // Sent first, so the agent finds it waiting when it is stopped.
                             if now {
                                 client.interrupt_and_read(&session)?;
@@ -4357,6 +4484,7 @@ impl eframe::App for App {
         }
         #[cfg(feature = "selftest")]
         selftest::step(self, ui.ctx());
+        self.keep_drafts(false);
         egui::CentralPanel::default().show(ui, |ui| {
             if !self.logged_in {
                 self.login_form(ui);
@@ -4387,6 +4515,8 @@ impl eframe::App for App {
         for tab in self.tabs.values() {
             tab.shared.stop.store(true, Ordering::SeqCst);
         }
+        self.keep_drafts(true);
+        self.vault = None;
         self.manager.lock().unwrap().logout();
     }
 }
@@ -5230,5 +5360,38 @@ mod suggestion_tests {
         assert_eq!(clean_suggestion("NONE"), None);
         assert_eq!(clean_suggestion("None."), None);
         assert_eq!(clean_suggestion("   "), None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn draft(text: &str, files: &[&str]) -> Draft {
+        Draft { text: text.into(), files: files.iter().map(PathBuf::from).collect() }
+    }
+
+    #[test]
+    fn an_unsent_message_is_kept_sealed_and_removed_when_sent() {
+        let base = std::env::temp_dir().join(format!("anoncode-drafts-{}", std::process::id()));
+        let store = Store::new(Arc::new(crate::vault::Vault::create("a long enough passphrase").unwrap()), &base).unwrap();
+        let long = "a very long message\n".repeat(5000);
+        let kept = draft(&long, &["/work/a.png"]);
+        kept.keep(&store, "p1").unwrap();
+        assert!(Draft::load(&store, "p1") == kept);
+        assert!(Draft::load(&store, "p2").is_empty());
+        let sealed = std::fs::read(base.join("drafts/p1.enc")).unwrap();
+        assert!(!String::from_utf8_lossy(&sealed).contains("very long"));
+        draft("", &[]).keep(&store, "p1").unwrap();
+        assert!(!store.has(DRAFTS, "p1"));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_message_put_back_does_not_replace_what_was_typed_since() {
+        assert!(draft("first", &["/a"]).before(draft("second", &["/a", "/b"])) == draft("first\n\nsecond", &["/a", "/b"]));
+        assert!(draft("first", &[]).before(draft("", &[])) == draft("first", &[]));
+        assert!(draft("same", &[]).before(draft("same", &[])) == draft("same", &[]));
+        assert!(draft("", &[]).before(draft("typed", &[])) == draft("typed", &[]));
     }
 }
