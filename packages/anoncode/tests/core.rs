@@ -145,7 +145,7 @@ fn runspace_round_trip() {
 
 #[test]
 fn many_files_unpack_whole_and_skipped_folders_are_left_out() {
-    let dir = tmp("many");
+    let dir = tmp("many-skipped");
     let store = Store::new(Arc::new(vault()), dir.join("sealed")).unwrap();
     let mut efs = Efs::open(store.clone(), "cache").unwrap();
     for i in 0..500 {
