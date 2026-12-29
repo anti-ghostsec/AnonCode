@@ -118,6 +118,10 @@ is in [HARNESS.md](../packages/anoncode-plugins/HARNESS.md).
   "keep, don't send" (the default) only shows them in `/lessons`; "keep and send" sends the
   matching ones as reference notes and gives the agent a `lessons` tool. `/lessons forget
   <id>` withdraws one.
+- **Notes.** The agent has a `notes` tool to write itself short notes on the project, kept
+  across chats and sealed with the rest of its data. Notes matching the task are sent with
+  each request as reference. `/notes` shows them, `/notes forget <title>` removes one, and
+  anything that looks like a credential is refused.
 - **inspect agent.** A read-only subagent for going through big files or logs without filling
   the chat.
 - **Subagents side by side.** A subagent started with `isolation: "worktree"` works in its own

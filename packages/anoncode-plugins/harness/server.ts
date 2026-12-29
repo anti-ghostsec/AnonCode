@@ -8,6 +8,7 @@ import { Leases } from "./leases"
 import { Untrusted } from "./untrusted"
 import { Guards } from "./guards"
 import { Lessons } from "./lessons"
+import { Notes } from "./notes"
 import { RepoMap } from "./repomap"
 import { TaskRecord } from "./record"
 import { Turns } from "./turns"
@@ -26,8 +27,9 @@ import { Wake } from "./wake"
  * - A read cut short says how long the file is and to search it rather than page through.
  * - Micro-compaction of old re-runnable tool outputs, by context mode.
  * - Lessons kept with evidence after a loop finishes, in shadow or use mode.
+ * - Notes the agent writes for itself, kept across conversations.
  *
- * Nothing here changes the stored conversation. The brief, the cleared outputs and the lessons exist only in the
+ * Nothing here changes the stored conversation. The brief, the cleared outputs, the lessons and the notes exist only in the
  * request the model is sent.
  */
 
@@ -203,7 +205,8 @@ export default Plugin.define({
       const brief = TaskRecord.brief(session.record, focus, goals)
       const learned = lessonMode === "use" ? Lessons.block(Lessons.search(await allLessons(), focus, 6)) : ""
       const shared = Family.brief(Bridge.family(event.sessionID))
-      const note = [brief, shared, learned].filter(Boolean).join("\n\n")
+      const notes = Notes.block(await allNotes(), focus)
+      const note = [brief, shared, learned, notes].filter(Boolean).join("\n\n")
       if (!note) return
       const text = `<harness_note>\n${note}\n</harness_note>`
       const last = messages.at(-1)
@@ -306,6 +309,21 @@ export default Plugin.define({
 
     // Lessons: kept after a loop finishes.
     const allLessons = async () => ((await ctx.storage.get("lessons")) as Lessons.Lesson[] | undefined) ?? []
+    const allNotes = async () => ((await ctx.storage.get("notes")) as Notes.Note[] | undefined) ?? []
+    // One change at a time: two chats saving at once must not lose either note.
+    const pending = { change: Promise.resolve("") }
+    const changeNotes = (change: (notes: readonly Notes.Note[]) => Notes.Saved) => {
+      const next = pending.change
+        .catch(() => "")
+        .then(async () => {
+          const before = await allNotes()
+          const result = change(before)
+          if (result.notes !== before) await ctx.storage.set("notes", [...result.notes])
+          return result.message
+        })
+      pending.change = next
+      return next
+    }
     const stopLessons = Bridge.onLoopFinished((sessionID, task) => {
       if (lessonMode === "off") return
       void (async () => {
@@ -359,6 +377,30 @@ export default Plugin.define({
         input: { type: "object", properties: { query: { type: "string", description: "Part of a key or text to filter by" } } },
         execute: async (input, context) => ({ content: TaskRecord.lookup((await load(context.sessionID)).record, queryOf(input)) }),
       })
+      editor.add({
+        name: "notes",
+        options: { codemode: false },
+        description:
+          "Your own notes on this project, kept across conversations. Save what would save time next time and is not already in the repository: the command that really builds or tests here, a trap and its fix, a decision the user made and why. One fact per note, with a short title; saving under an existing title replaces it. Remove a note that turns out wrong. Notes that match the task are sent to you automatically; list or search to read the others. Never save keys, passwords or personal details.",
+        input: {
+          type: "object",
+          properties: {
+            action: { type: "string", enum: ["save", "remove", "list", "search"] },
+            title: { type: "string", description: "The note's title (save, remove)" },
+            text: { type: "string", description: "What to remember (save)" },
+            query: { type: "string", description: "Words to look for (search)" },
+          },
+          required: ["action"],
+        },
+        execute: async (input) => {
+          const value = (input ?? {}) as { action?: unknown; title?: unknown; text?: unknown }
+          const title = typeof value.title === "string" ? value.title : ""
+          const text = typeof value.text === "string" ? value.text : ""
+          if (value.action === "save") return { content: await changeNotes((notes) => Notes.save(notes, title, text, Date.now())) }
+          if (value.action === "remove") return { content: await changeNotes((notes) => Notes.remove(notes, title)) }
+          return { content: Notes.format(Notes.search(await allNotes(), value.action === "search" ? queryOf(input) : "")) }
+        },
+      })
       if (lessonMode !== "off")
         editor.add({
           name: "lessons",
@@ -376,6 +418,15 @@ export default Plugin.define({
         execute: async (input) => {
           const session = await load(input.sessionID)
           throw new Error(TaskRecord.brief(session.record, "", Bridge.goals(input.sessionID)) || "The record is empty: no tool has run in this conversation yet.")
+        },
+      })
+      editor.add({
+        name: "notes",
+        description: "show the notes the agent keeps on this project [forget <title>]",
+        execute: async (input) => {
+          const text = input.prompt.text.trim()
+          if (text.startsWith("forget ")) throw new Error(await changeNotes((notes) => Notes.remove(notes, text.slice("forget ".length))))
+          throw new Error(`${Notes.format(Notes.search(await allNotes(), ""))}\n\n/notes forget <title>   remove one`)
         },
       })
       editor.add({

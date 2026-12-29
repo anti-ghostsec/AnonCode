@@ -128,7 +128,7 @@ Skip anything not backed by a fact. Never include credentials, tokens, personal 
 
 const STOP = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "use", "not", "all", "any"])
 
-function terms(text: string) {
+export function terms(text: string) {
   return normalize(text)
     .split(" ")
     .filter((word) => word.length > 2 && !STOP.has(word))

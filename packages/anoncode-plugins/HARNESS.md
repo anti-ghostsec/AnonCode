@@ -105,6 +105,11 @@ plugin's tests with `packages/anoncode-plugins/test.sh`.
 - [x] **27. Withdrawn when wrong.** ARTEX: `/lessons forget <id>` withdraws one.
 - [x] **28. Searchable.** artex-pro experience search: a `lessons` tool lets the agent look
   lessons up.
+- [x] **29. Notes to itself.** The `notes` tool lets the agent save, replace, remove and search
+  short notes on the project, whatever the lessons setting. They need no evidence, since they
+  are written on purpose, but go through the same screening, and are limited to 60 notes of
+  1,200 characters. Those matching the task are sent whole with each request, the others by
+  title. `/notes` shows them and `/notes forget <title>` removes one.
 
 ## Phase 4: subagents working side by side (`core` subagent tool, `harness`, `campaign`)
 

@@ -221,3 +221,20 @@ test("open todos are brought up once per state of the list, and never an old lis
   await idle("u4")
   expect(run.prompts).toHaveLength(2)
 })
+
+test("a note the agent saves is sent in another chat and can be forgotten", async () => {
+  const run = await start()
+  const notes = run.tools.get("notes")
+  const saved = await Promise.all([
+    notes.execute({ action: "save", title: "Water shader", text: "It needs GLSL 330." }, { sessionID: "s-notes-1" }),
+    notes.execute({ action: "save", title: "Release", text: "Tag after the build." }, { sessionID: "s-notes-2" }),
+  ])
+  expect(saved.map((item: any) => item.content)).toEqual(['Saved the note "Water shader".', 'Saved the note "Release".'])
+  const messages: any[] = [{ role: "user", content: [{ type: "text", text: "fix the water shader" }] }]
+  await run.hooks.get("session.context")!({ sessionID: "s-notes-3", messages, model: { providerID: "deepseek", id: "flash" } })
+  expect(messages[0].content.at(-1).text).toContain("GLSL 330")
+  expect((await notes.execute({ action: "search", query: "tag" }, { sessionID: "s" })).content).toContain("Release")
+  const forget = run.commands.get("notes").execute({ sessionID: "s", prompt: { text: "forget release" } })
+  await expect(forget).rejects.toThrow("Removed")
+  expect((run.storage.get("notes") as any[]).map((note) => note.title)).toEqual(["Water shader"])
+})
