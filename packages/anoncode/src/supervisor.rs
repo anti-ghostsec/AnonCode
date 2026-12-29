@@ -77,6 +77,8 @@ const SANDBOX_TOOLS: &str = "/opt/tools";
 const TOOLCHAINS: &[&str] = &[".local/bin", ".local/lib", ".cargo/bin", ".rustup", ".bun/bin"];
 /// System folders the sandbox sees, read-only.
 const SYSTEM: &[&str] = &["/usr", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/etc"];
+/// The list of installed packages on Debian and systems based on it.
+const DPKG_STATUS: &str = "/var/lib/dpkg/status";
 /// Sealed records saying a project's plaintext copies were written out.
 /// Only someone holding the key can make one, so a copy left behind by a
 /// crash is sealed back in only if it was AnonCode's own.
@@ -608,6 +610,15 @@ impl Manager {
             }
         }
         path.extend(["/usr/local/bin", "/usr/bin", "/bin"].map(String::from));
+        // get-tool, and the programs it fetched for this project: after the system's own.
+        let cache_dir = match (settings.tool_cache, sandboxed) {
+            (true, true) => PathBuf::from(SANDBOX_CACHE),
+            (true, false) => paths.cache.clone(),
+            (false, _) => home.clone(),
+        };
+        let fetched = cache_dir.join(if settings.tool_cache { "tools" } else { "cache/tools" }).to_string_lossy().into_owned();
+        path.push(code.join("packages/anoncode/tools").to_string_lossy().into_owned());
+        path.push(format!("{fetched}/bin"));
         // Without the sandbox, every other folder on the person's own PATH too, after these.
         if !sandboxed {
             for dir in std::env::var_os("PATH").map(|p| std::env::split_paths(&p).collect::<Vec<_>>()).unwrap_or_default() {
@@ -737,11 +748,7 @@ impl Manager {
         }
         // Build caches: on disk and sealed with the project when kept,
         // otherwise in RAM with the agent's data and gone when it locks.
-        let cache_dir = match (settings.tool_cache, sandboxed) {
-            (true, true) => PathBuf::from(SANDBOX_CACHE),
-            (true, false) => paths.cache.clone(),
-            (false, _) => home.clone(),
-        };
+        env.push(("ANONCODE_TOOLS".into(), fetched));
         let sub = |name: &str| cache_dir.join(name).to_string_lossy().into_owned();
         let (xdg, cargo) = if settings.tool_cache { ("xdg", "cargo") } else { ("cache", ".cargo") };
         env.push(("XDG_CACHE_HOME".into(), sub(xdg)));
@@ -798,6 +805,10 @@ impl Manager {
                 }
             }
             add(&["--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--tmpfs", "/run"]);
+            // Which packages the system has, so get-tool fetches only what is missing.
+            if Path::new(DPKG_STATUS).is_file() {
+                add(&["--ro-bind", DPKG_STATUS, DPKG_STATUS]);
+            }
             // DNS settings that point into /run (systemd-resolved).
             if let Ok(real) = fs::canonicalize("/etc/resolv.conf") {
                 if real.starts_with("/run") {

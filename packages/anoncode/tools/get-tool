@@ -1,0 +1,86 @@
+#!/bin/sh
+# get-tool PACKAGE...: gets Debian or Ubuntu packages without root.
+#
+# They are downloaded from the system's own package sources, checked by apt,
+# and unpacked into $ANONCODE_TOOLS. Nothing outside that folder changes, and
+# no install script is run. Each program gets a small starter in
+# $ANONCODE_TOOLS/bin, which is on the agent's PATH.
+set -eu
+
+if [ $# -eq 0 ]; then
+  echo "usage: get-tool PACKAGE...   (for example: get-tool xvfb)" >&2
+  exit 2
+fi
+for name in "$@"; do
+  case $name in
+    -* | *[!a-z0-9.+:-]*) echo "get-tool: not a package name: $name" >&2; exit 2 ;;
+  esac
+done
+if ! command -v apt-get >/dev/null || ! command -v dpkg-deb >/dev/null; then
+  echo "get-tool: works only on Debian, Ubuntu and systems based on them" >&2
+  exit 1
+fi
+
+tools=${ANONCODE_TOOLS:?get-tool: ANONCODE_TOOLS is not set}
+apt=${TMPDIR:-/tmp}/get-tool
+mkdir -p "$tools/bin" "$apt/lists/partial" "$apt/cache/archives/partial" "$apt/debs"
+
+run_apt() {
+  apt-get -q -o Dir::State="$apt" -o Dir::State::Lists="$apt/lists" \
+    -o Dir::State::status=/var/lib/dpkg/status -o Dir::Cache="$apt/cache" \
+    -o Acquire::GzipIndexes=true -o Acquire::Languages=none -o APT::Sandbox::User= \
+    -o Debug::NoLocking=1 "$@"
+}
+
+failed() {
+  grep '^E:' "$apt/log" >&2 || tail -n 5 "$apt/log" >&2
+  exit 1
+}
+
+# The list of packages is fetched once a day.
+if [ -z "$(find "$apt/updated" -mmin -1440 2>/dev/null)" ]; then
+  echo "Getting the list of packages..."
+  run_apt update >"$apt/log" 2>&1 || { failed; }
+  touch "$apt/updated"
+fi
+
+# What is missing, with everything it needs.
+run_apt -s install --no-install-recommends "$@" >"$apt/plan" 2>"$apt/log" || { failed; }
+missing=$(awk '$1 == "Inst" { print $2 }' "$apt/plan")
+if [ -z "$missing" ]; then
+  echo "Already installed on this system: $*"
+  exit 0
+fi
+
+echo "Downloading:" $missing
+rm -f "$apt"/debs/*.deb
+# shellcheck disable=SC2086
+(cd "$apt/debs" && run_apt download $missing) >"$apt/log" 2>&1 || { failed; }
+for deb in "$apt"/debs/*.deb; do
+  dpkg-deb -x "$deb" "$tools"
+done
+rm -f "$apt"/debs/*.deb
+
+# The starters find the libraries and modules that came along.
+for program in "$tools"/usr/bin/* "$tools"/usr/sbin/* "$tools"/usr/games/*; do
+  [ -f "$program" ] && [ -x "$program" ] || continue
+  starter=$tools/bin/$(basename "$program")
+  cat >"$starter" <<'EOF'
+#!/bin/sh
+t=$(dirname "$(dirname "$(readlink -f "$0")")")
+for d in "$t"/usr/lib/*-linux-gnu* "$t"/usr/lib; do
+  [ -d "$d" ] && LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+$LD_LIBRARY_PATH:}$d"
+done
+[ -d "$t/usr/lib/python3/dist-packages" ] && PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$t/usr/lib/python3/dist-packages" && export PYTHONPATH
+XDG_DATA_DIRS="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}:$t/usr/share"
+export LD_LIBRARY_PATH XDG_DATA_DIRS
+EOF
+  printf 'exec "$t/%s" "$@"\n' "${program#"$tools"/}" >>"$starter"
+  chmod 755 "$starter"
+done
+
+echo "Unpacked into $tools. Programs that can be run by name now:"
+ls "$tools/bin"
+if [ -d "$tools/usr/lib/python3/dist-packages" ]; then
+  echo "For its Python modules, run python3 with PYTHONPATH=$tools/usr/lib/python3/dist-packages"
+fi
