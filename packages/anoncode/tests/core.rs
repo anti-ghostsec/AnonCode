@@ -144,6 +144,39 @@ fn runspace_round_trip() {
 }
 
 #[test]
+fn many_files_unpack_whole_and_skipped_folders_are_left_out() {
+    let dir = tmp("many");
+    let store = Store::new(Arc::new(vault()), dir.join("sealed")).unwrap();
+    let mut efs = Efs::open(store.clone(), "cache").unwrap();
+    for i in 0..500 {
+        efs.write(&format!("cargo/registry/cache/{}/f{i}", i % 7), format!("body {i}").as_bytes(), 1_700_000_000_000 + i, false).unwrap();
+    }
+    efs.write("cargo/registry/src/a/lib.rs", b"again", 1, false).unwrap();
+    efs.write("cargo/registry/srcs", b"not skipped", 1, false).unwrap();
+    efs.flush().unwrap();
+
+    let skip = ["cargo/registry/src"];
+    let work = dir.join("work");
+    assert_eq!(runspace::materialize_skipping(&efs, &work, &skip).unwrap(), 501);
+    for i in 0..500 {
+        assert_eq!(fs::read_to_string(work.join(format!("cargo/registry/cache/{}/f{i}", i % 7))).unwrap(), format!("body {i}"));
+    }
+    assert!(!work.join("cargo/registry/src").exists());
+
+    // What is unpacked again there is not sealed, and the old copy goes.
+    fs::create_dir_all(work.join("cargo/registry/src/a")).unwrap();
+    fs::write(work.join("cargo/registry/src/a/lib.rs"), b"again").unwrap();
+    let s = runspace::sync_back_skipping(&mut efs, &work, &skip).unwrap();
+    assert_eq!((s.changed.len(), s.deleted.as_slice()), (0, &["cargo/registry/src/a/lib.rs".to_string()][..]));
+
+    // One damaged record fails the whole unpacking instead of leaving a file out.
+    let sealed = dir.join("sealed/cache");
+    let record = fs::read_dir(&sealed).unwrap().map(|e| e.unwrap().path()).find(|p| p.file_name().unwrap().to_str().unwrap().starts_with('g')).unwrap();
+    fs::write(&record, b"junk").unwrap();
+    assert!(runspace::materialize(&Efs::open(store, "cache").unwrap(), &dir.join("again")).is_err());
+}
+
+#[test]
 fn record_names_are_keyed_and_first_anoncode_records_still_read() {
     use sha2::{Digest, Sha256};
     let dir = tmp("names");

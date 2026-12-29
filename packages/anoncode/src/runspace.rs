@@ -9,11 +9,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use crate::efs::{sha256_hex, Efs};
+use crate::efs::{sha256_hex, Efs, Entry};
 use crate::fsx::{create_private_dir, join_within};
 use crate::Result;
 
@@ -30,40 +31,97 @@ pub struct Synced {
     pub skipped: Vec<String>,
 }
 
+/// Threads that unpack a project. A few are enough to keep a disk busy, and
+/// the rest of the machine stays free.
+const UNPACKERS: usize = 4;
+
 /// Writes every file in `efs` under `dir`. Returns how many were written.
 pub fn materialize(efs: &Efs, dir: &Path) -> Result<usize> {
+    materialize_skipping(efs, dir, &[])
+}
+
+/// [`materialize`], leaving out what is under the `skip` paths.
+pub fn materialize_skipping(efs: &Efs, dir: &Path, skip: &[&str]) -> Result<usize> {
     create_private_dir(dir)?;
-    let mut n = 0;
+    let mut files = Vec::new();
+    let mut links = Vec::new();
+    let mut parents = BTreeSet::new();
     for (path, entry) in efs.manifest() {
-        let abs = join_within(dir, path)?;
-        if let Some(parent) = abs.parent() {
-            fs::create_dir_all(parent)?;
-        }
-        if let Some(target) = &entry.link {
-            #[cfg(unix)]
-            {
-                let _ = fs::remove_file(&abs);
-                std::os::unix::fs::symlink(target, &abs)?;
-            }
-            #[cfg(not(unix))]
-            let _ = target;
-            n += 1;
+        if under(path, skip) {
             continue;
         }
-        let Some(data) = efs.read(path)? else { continue };
-        fs::write(&abs, &data[..])?;
+        let abs = join_within(dir, path)?;
+        if let Some(parent) = abs.parent() {
+            if !parents.contains(parent) {
+                fs::create_dir_all(parent)?;
+                parents.insert(parent.to_path_buf());
+            }
+        }
+        if let Some(target) = &entry.link {
+            links.push((target, abs));
+        } else {
+            files.push((path, entry, abs));
+        }
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(UNPACKERS);
+    let next = AtomicUsize::new(0);
+    let failed = AtomicBool::new(false);
+    let work = || -> Result<usize> {
+        let mut n = 0;
+        while !failed.load(Ordering::Relaxed) {
+            let Some((path, entry, abs)) = files.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+            match write_out(efs, path, entry, abs) {
+                Ok(true) => n += 1,
+                Ok(false) => {}
+                Err(e) => {
+                    failed.store(true, Ordering::Relaxed);
+                    return Err(e);
+                }
+            }
+        }
+        Ok(n)
+    };
+    let mut n = std::thread::scope(|scope| {
+        let running: Vec<_> = (0..threads).map(|_| scope.spawn(work)).collect();
+        running.into_iter().map(|t| t.join().expect("unpacking a file panicked")).sum::<Result<usize>>()
+    })?;
+    // Links last, so no file is ever written through one.
+    for (target, abs) in links {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&abs, fs::Permissions::from_mode(if entry.exec { 0o700 } else { 0o600 }))?;
+            let _ = fs::remove_file(&abs);
+            std::os::unix::fs::symlink(target, &abs)?;
         }
-        // Keep the recorded time, so the next sync sees the file as unchanged
-        // and build tools don't see everything as new.
-        let file = fs::File::options().write(true).open(&abs)?;
-        let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(entry.mtime));
+        #[cfg(not(unix))]
+        let _ = (target, abs);
         n += 1;
     }
     Ok(n)
+}
+
+/// Writes one file with its mode and recorded time. False if its record is gone.
+fn write_out(efs: &Efs, path: &str, entry: &Entry, abs: &Path) -> Result<bool> {
+    let Some(data) = efs.read(path)? else { return Ok(false) };
+    let mut opts = fs::File::options();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(abs)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        file.set_permissions(fs::Permissions::from_mode(if entry.exec { 0o700 } else { 0o600 }))?;
+    }
+    file.write_all(&data)?;
+    // Keep the recorded time, so the next sync sees the file as unchanged
+    // and build tools don't see everything as new.
+    let _ = file.set_modified(UNIX_EPOCH + Duration::from_millis(entry.mtime));
+    Ok(true)
+}
+
+/// Whether `path` is one of `folders` or inside one.
+fn under(path: &str, folders: &[&str]) -> bool {
+    folders.iter().any(|f| path.strip_prefix(f).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
 }
 
 /// Seals files that were created or changed under `dir` into `efs`, and
@@ -73,7 +131,8 @@ pub fn sync_back(efs: &mut Efs, dir: &Path) -> Result<Synced> {
     sync_back_skipping(efs, dir, SKIP_DIRS)
 }
 
-/// [`sync_back`] with its own list of folder names to leave out.
+/// [`sync_back`] with its own list to leave out: folder names, and paths from
+/// the root (those with a `/`).
 pub fn sync_back_skipping(efs: &mut Efs, dir: &Path, skip: &[&str]) -> Result<Synced> {
     let mut out = Synced::default();
     let mut seen = BTreeSet::new();
@@ -106,7 +165,7 @@ fn walk(efs: &mut Efs, root: &Path, dir: &Path, skip: &[&str], seen: &mut BTreeS
         };
         let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_millis() as u64).unwrap_or(0);
         if meta.is_dir() {
-            if name.to_str().is_some_and(|n| skip.contains(&n)) {
+            if name.to_str().is_some_and(|n| skip.contains(&n)) || skip.contains(&rel.as_str()) {
                 continue;
             }
             walk(efs, root, &full, skip, seen, out)?;

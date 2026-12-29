@@ -40,6 +40,11 @@ use crate::{Error, Result};
 /// caches (compiled code, downloaded tools), which are made again.
 const HOME_SKIP: &[&str] = &["log", "locks", "pty", "cache", ".cargo", "tmp", "node_modules", "target", ".next", "__pycache__", ".venv"];
 
+/// Folders of the kept build cache that are not sealed: cargo unpacks them
+/// again, by itself and offline, from the archives next to them. They are by
+/// far the most files in it, and each one made opening a project slower.
+const CACHE_SKIP: &[&str] = &["cargo/registry/src", "cargo/git/checkouts"];
+
 pub struct Config {
     /// The AnonCode folder (the one holding `packages/`).
     pub root: PathBuf,
@@ -526,10 +531,10 @@ impl Manager {
         if self.settings().unwrap_or_default().tool_cache {
             let mut cache = Efs::open(store.clone(), "cache")?;
             if store.has("meta", MARK_CACHE) && paths.cache.is_dir() {
-                runspace::sync_back_skipping(&mut cache, &paths.cache, &[])?;
+                runspace::sync_back_skipping(&mut cache, &paths.cache, CACHE_SKIP)?;
             } else {
                 runspace::wipe(&paths.cache)?;
-                runspace::materialize(&cache, &paths.cache)?;
+                runspace::materialize_skipping(&cache, &paths.cache, CACHE_SKIP)?;
                 store.put_with("meta", MARK_CACHE, b"1", true)?;
             }
             create_private_dir(&paths.cache)?;
@@ -935,7 +940,7 @@ impl Manager {
         let s = runspace::sync_back_skipping(&mut state, &paths.home, HOME_SKIP)?;
         if store.has("meta", MARK_CACHE) && paths.cache.is_dir() {
             let mut cache = Efs::open(store, "cache")?;
-            runspace::sync_back_skipping(&mut cache, &paths.cache, &[])?;
+            runspace::sync_back_skipping(&mut cache, &paths.cache, CACHE_SKIP)?;
         }
         let mut skipped = p.skipped;
         skipped.extend(s.skipped.into_iter().map(|x| format!("(agent data) {x}")));
